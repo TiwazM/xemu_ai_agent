@@ -110,6 +110,7 @@ static const struct xemutools_configdef_switch_st switch_options[] = {
 	{ "nosound", "Disables audio output generation", &configdb.nosound },
 	{ "noopl3", "Disables OPL3 emulation", &configdb.noopl3 },
 	{ "nomcp", "Disables M65-MCP (mathematics coprocessor at $FFDF000) emulation", &configdb.nomcp },
+	{ "ram512", "512K of chip RAM: $60000-$7FFFF is RAM too (a core built so; the MEGA65's own have 384K)", &configdb.ram512 },
 	{ "lockvideostd", "Lock video standard (programs cannot change it)", &configdb.lock_videostd },
 	{ "curskeyjoy", "Cursor keys as joystick [makes your emulator unsable to move cursor in BASIC/etc!]", &hid_joy_on_cursor_keys },
 	{ "showscanlines", "Show scanlines in V200 modes", &configdb.show_scanlines },
@@ -170,6 +171,7 @@ static const void *do_not_save_opts[] = {
 	&configdb.cart, &configdb.winpos, &configdb.ramcheckread, &configdb.init_attic,
 	&configdb.prg_test, &configdb.prg_exit,
 	&configdb.nomcp,	// (a stock Xemu, which does not know the option, may read the same saved config)
+	&configdb.ram512,	// (the same; and a machine with more RAM than a MEGA65 has should be asked for each time)
 	NULL
 };
 

@@ -11,6 +11,11 @@ M65-MCP's repository (TiwazM/m65-mcp).
 It is on by default; `-nomcp` leaves `$FFDF000` undecoded, as on a stock
 MEGA65 (MID at `$FFDF101` then does not read `$4D`).
 
+A second option goes with a variant of that core: `-ram512` makes
+`$60000-$7FFFF` chip RAM, as a core built with 512 KB of it has (the
+MEGA65's own cores have 384 KB, and so has Xemu without the option). It
+is the CPU's and the DMA's side only: the VIC-IV does not show from there.
+
 ## How it is emulated
 
 | | |

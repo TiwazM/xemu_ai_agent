@@ -133,6 +133,7 @@ typedef enum {
 	MEM_SLOT_TYPE_LEGACY_IO,
 	// These can occur only in MAP'ed slots (or in special slots), assigned by the linear address decoder (NOT the CPU's one!)
 	MEM_SLOT_TYPE_MAIN_RAM,
+	MEM_SLOT_TYPE_HIGH_RAM,		// $60000-$7FFFF: main RAM with -ram512, nothing otherwise
 	MEM_SLOT_TYPE_ROM,		// maybe normal RAM, if ROM write protection is off
 	MEM_SLOT_TYPE_SHARED_RAM,
 	MEM_SLOT_TYPE_IO,
@@ -398,7 +399,8 @@ static const struct mem_map_st mem_map[] = {
 	{ 0x0001F800U, 0x0001FFFFU, MEM_SLOT_TYPE_SHARED_RAM	}, // "shared" area, 2K of coulour RAM [C65 legacy], b/c of performance, we must distribute between both of normal and colour RAM
 	{ 0x00020000U, 0x0003FFFFU, MEM_SLOT_TYPE_ROM		}, // though it's called ROM, it can be normal RAM, if "ROM write protection" is off
 	{ 0x00040000U, 0x0005FFFFU, MEM_SLOT_TYPE_MAIN_RAM	},
-	{ 0x00060000U, 0x000FFFFFU, MEM_SLOT_TYPE_DUMMY		}, // upper "unused" area of C65 (!) memory map. It seems C65 ROMs want it (Expansion RAM?) so we define as unused.
+	{ 0x00060000U, 0x0007FFFFU, MEM_SLOT_TYPE_HIGH_RAM	}, // RAM in a core built with 512K of chip RAM (-ram512); in the MEGA65's own cores it is as the area below
+	{ 0x00080000U, 0x000FFFFFU, MEM_SLOT_TYPE_DUMMY		}, // upper "unused" area of C65 (!) memory map. It seems C65 ROMs want it (Expansion RAM?) so we define as unused.
 	{ 0x00100000U, 0x03FFFFFFU, MEM_SLOT_TYPE_UNDECODED	},
 	{ 0x04000000U, 0x07FFFFFFU, MEM_SLOT_TYPE_SLOW_DEVICES	},
 	{ 0x08000000U, 0x087FFFFFU, MEM_SLOT_TYPE_ATTIC_RAM	}, // "slow RAM" also called "hyper RAM" (not to be confused with hypervisor RAM!) or "Attic RAM"
@@ -505,6 +507,14 @@ static void resolve_linear_slot ( const Uint32 slot, const Uint32 addr )
 #endif
 	mem_slot_type[slot] = p->type;
 	switch (p->type) {
+		case MEM_SLOT_TYPE_HIGH_RAM:
+			if (XEMU_LIKELY(!configdb.ram512)) {
+				mem_slot_rd_func[slot] = dummy_reader;
+				mem_slot_wr_func[slot] = dummy_writer;
+				break;
+			}
+			// with -ram512 it is main RAM as the rest (the VIC-IV's side of it is not done: vic4.c does not show from there)
+			// FALLTHROUGH
 		case MEM_SLOT_TYPE_MAIN_RAM:
 			mem_slot_rd_func[slot] = main_ram_reader;
 			mem_slot_wr_func[slot] = main_ram_writer;
@@ -1008,7 +1018,7 @@ void memory_init (void )
 			(i != MEM_MAP_SIZE - 1 && (mem_map[i].first == 0x10000000U || mem_map[i].last == 0xFFFFFFFFU || mem_map[i].type == MEM_SLOT_TYPE_IMPOSSIBLE))
 		)
 			FATAL("INTERNAL XEMU FATAL ERROR: Bad memory decoding table 'mem_map' at entry #%d ($%X-$%X) [should start at $%X]", i, mem_map[i].first, mem_map[i].last, start_at);
-		if (mem_map[i].type == MEM_SLOT_TYPE_MAIN_RAM)
+		if (mem_map[i].type == MEM_SLOT_TYPE_MAIN_RAM || (mem_map[i].type == MEM_SLOT_TYPE_HIGH_RAM && configdb.ram512))
 			main_ram_size = mem_map[i].last + 1;
 	}
 	memset(D6XX_registers, 0, sizeof D6XX_registers);

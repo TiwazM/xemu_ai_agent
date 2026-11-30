@@ -110,6 +110,7 @@ struct configdb_st {
 	int	nosound;
 	int	noopl3;
 	int	nomcp;
+	int	ram512;
 	int	sidmask;
 	int	audiobuffersize;
 	int	fastboot;
