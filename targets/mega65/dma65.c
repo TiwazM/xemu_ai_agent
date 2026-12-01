@@ -82,8 +82,12 @@ static bool  mb_cross;			// (same as above, for the current session though)
 #define DMA_ADDRESSING(channel)		(((channel.addr >> 8) & 0xFFFFF) + channel.base)
 
 struct ldm_st {
-	Uint32 x_col, y_col, slope, slope_accu;
+	Uint32 x_col, y_col, slope, slope_accu;	// slope_accu: 17 bits, as the core's (bit 16 is what "toggle" follows)
+	Uint32 skip_acc;	// the major axis moves when this reaches $10000 (scaling: the skip rate is added a byte)
 	Uint8  slope_type;
+	Uint8  toggle;		// bit 16 of slope_accu as last seen: a change is a step of the minor axis
+	Uint8  skip_set;	// this job's options gave a skip rate (only then does scaling apply)
+	Uint8  dir_neg;		// the major axis goes backward (the list's direction bit)
 };
 
 // source and target DMA "channels":
@@ -202,29 +206,53 @@ static XEMU_INLINE void address_stepping ( struct dma_channel_st *const channel 
 		}
 		return;
 	}
-	// otherwise, we must deal with LDM. The following code is based
-	// on ideas found in a sample C implementation written by btoschi. THANKS!!
+	// Line drawing mode, as the MEGA65 core does it (gs4510.vhdl, DMAgicCopyRead and DMAgicCopyWrite):
+	// a byte, the major axis moves one pixel (always; with scaling, bit 4 of the slope type, only when
+	// the skip rate, taken as a 16-bit fraction, has added up to 1), the slope is added to its accumulator
+	// when it does, and the minor axis moves when the accumulator's bit 16 changed the byte before.
+	// The address is that of a pixel in 8 x 8 cards of 64 bytes: its bits 0-2 are x in the card, bits 3-5
+	// y, and leaving a card adds the column's or the row's offset.
 	// WARNING: in Xemu, I use a single variable for "addr" and lower 8 bit is the fractional part!!
-	channel->ldm.slope_accu += channel->ldm.slope;
-	if (channel->ldm.slope_type & 0x40) {
-		channel->addr += 0x800U;	// +8 -> we always step in Y
-		// Not sure it's correct at all. TODO: need some test material using this
-		if ((channel->addr & (7 << (3 + 8))) == (7 << (3 + 8)))
-			channel->addr += channel->ldm.y_col;
-		if (channel->ldm.slope_accu > 0xFFFFU) {
-			channel->ldm.slope_accu &= 0xFFFFU;
-			if (channel->ldm.slope_type & 0x20)
-				channel->addr -= ((channel->addr & 0x700) == 0) ? channel->ldm.x_col + 0x100 : 0x100;
-			else
-				channel->addr += ((channel->addr & 0x700) == 0x700) ? channel->ldm.x_col + 0x100 : 0x100;
-		}
-	} else {
-		channel->addr += ((channel->addr & 0x700) == 0x700) ? channel->ldm.x_col + 0x100 : 0x100;
-		if (channel->ldm.slope_accu > 0xFFFFU) {
-			channel->ldm.slope_accu &= 0xFFFFU;
-			channel->addr += (channel->ldm.slope_type & 0x20) ? -0x800 : 0x800;
-		}
+	struct ldm_st *const l = &channel->ldm;
+	const Uint32 skip = ((Uint32)channel->step_int << 8) | channel->step_fract;
+	if (l->skip_set && skip && (l->slope_type & 0x10))
+		l->skip_acc += skip;
+	else
+		l->skip_acc = 0x10000U;
+	const int major = (l->skip_acc >= 0x10000U);
+	const Uint8 seen = (l->slope_accu >> 16) & 1;
+	if (major) {
+		l->slope_accu = (l->slope_accu + l->slope) & 0x1FFFFU;
+		l->skip_acc &= 0xFFFFU;
 	}
+	int minor = 0;
+	if (l->toggle != seen) {
+		l->toggle = seen;
+		minor = 1;
+	}
+	int dx = 0, dy = 0;
+	if (l->slope_type & 0x40) {
+		if (major)
+			dy = l->dir_neg ? -1 : 1;
+		if (minor)
+			dx = (l->slope_type & 0x20) ? -1 : 1;
+	} else {
+		if (major)
+			dx = l->dir_neg ? -1 : 1;
+		if (minor)
+			dy = (l->slope_type & 0x20) ? -1 : 1;
+	}
+	const int a = channel->addr;
+	int delta = 0;
+	if (dx > 0)
+		delta += ((a & 0x700) == 0x700) ? 0x100 + (int)l->x_col : 0x100;
+	else if (dx < 0)
+		delta -= ((a & 0x700) == 0x000) ? 0x100 + (int)l->x_col : 0x100;
+	if (dy > 0)
+		delta += ((a & 0x3800) == 0x3800) ? 0x800 + (int)l->y_col : 0x800;
+	else if (dy < 0)
+		delta -= ((a & 0x3800) == 0x0000) ? 0x800 + (int)l->y_col : 0x800;
+	channel->addr += delta;
 }
 
 
@@ -392,6 +420,11 @@ int dma_update ( void )
 		cycles += DMA_CYCLES_ENTRY + (first_entry ? DMA_CYCLES_START : 0);
 		first_entry = false;
 		job_bytes = 0;
+		// (the core starts these afresh for every job of a list)
+		source.ldm.skip_set = 0;
+		target.ldm.skip_set = 0;
+		source.ldm.skip_acc = 0x10000U;
+		target.ldm.skip_acc = 0x10000U;
 		if (enhanced_mode) {
 			list_entry_pos = 0;
 			for (;;) {
@@ -432,15 +465,19 @@ int dma_update ( void )
 						break;
 					case 0x82:	// set source skip rate, fraction part
 						source.step_fract = optval;
+						source.ldm.skip_set = 1;
 						break;
 					case 0x83:	// set source skip rate, integer part
 						source.step_int = optval;
+						source.ldm.skip_set = 1;
 						break;
 					case 0x84:	// set target skip rate, fraction part
 						target.step_fract = optval;
+						target.ldm.skip_set = 1;
 						break;
 					case 0x85:	// set target skip rate, integer part
 						target.step_int = optval;
+						target.ldm.skip_set = 1;
 						break;
 					case 0x86:	// byte value to be treated as "transparent" (ie: skip writing that data), if enabled
 						transparency = (transparency & 0x100) | (unsigned int)optval;
@@ -464,10 +501,10 @@ int dma_update ( void )
 						target.ldm.slope = (target.ldm.slope & 0x00FFU) + (optval << 8);
 						break;
 					case 0x8D:	// DMA line drawing mode TARGET - Slope init value (LSB)
-						target.ldm.slope_accu = (target.ldm.slope_accu & 0xFF00U) + optval;
+						target.ldm.slope_accu = (target.ldm.slope_accu & 0x1FF00U) + optval;
 						break;
 					case 0x8E:	// DMA line drawing mode TARGET - Slope init value (MSB)
-						target.ldm.slope_accu = (target.ldm.slope_accu & 0x00FFU) + (optval << 8);
+						target.ldm.slope_accu = (target.ldm.slope_accu & 0x100FFU) + (optval << 8);
 						break;
 					case 0x8F:	// DMA line drawing mode TARGET - Slope type
 						target.ldm.slope_type = optval;
@@ -500,10 +537,10 @@ int dma_update ( void )
 						source.ldm.slope = (source.ldm.slope & 0x00FFU) + (optval << 8);
 						break;
 					case 0x9D:	// DMA line drawing mode SOURCE - Slope init value (LSB)
-						source.ldm.slope_accu = (source.ldm.slope_accu & 0xFF00U) + optval;
+						source.ldm.slope_accu = (source.ldm.slope_accu & 0x1FF00U) + optval;
 						break;
 					case 0x9E:	// DMA line drawing mode SOURCE - Slope init value (MSB)
-						source.ldm.slope_accu = (source.ldm.slope_accu & 0x00FFU) + (optval << 8);
+						source.ldm.slope_accu = (source.ldm.slope_accu & 0x100FFU) + (optval << 8);
 						break;
 					case 0x9F:	// DMA line drawing mode SOURCE - Slope type
 						source.ldm.slope_type = optval;
@@ -584,6 +621,22 @@ int dma_update ( void )
 				minterms[2] = (command &  64) ? 0xFF : 0x00;
 				minterms[3] = (command & 128) ? 0xFF : 0x00;
 			}
+		}
+		// Line drawing mode: the major axis goes the way the list's direction bit says, and the core adds
+		// the slope once before the first byte
+		source.ldm.dir_neg = (source.step < 0);
+		target.ldm.dir_neg = (target.step < 0);
+		if (session_revision) {
+			source.ldm.dir_neg = !!(command & 16);
+			target.ldm.dir_neg = !!(command & 32);
+		}
+		if (source.ldm.slope_type & 0x80) {
+			source.ldm.toggle = (source.ldm.slope_accu >> 16) & 1;
+			source.ldm.slope_accu = (source.ldm.slope_accu + source.ldm.slope) & 0x1FFFFU;
+		}
+		if (target.ldm.slope_type & 0x80) {
+			target.ldm.toggle = (target.ldm.slope_accu >> 16) & 1;
+			target.ldm.slope_accu = (target.ldm.slope_accu + target.ldm.slope) & 0x1FFFFU;
 		}
 		// use modulo mode if:
 		//   * dma_init() is used with this feature to be enabled
