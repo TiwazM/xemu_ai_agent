@@ -25,7 +25,13 @@
  *   4  + MCP-3 stage 1 (src/mcp/MCP3.md): the vertex array, the result buffer
  *        and their registers ($000-$0FF, the window $800-$FFF), VIN, VNEXT,
  *        VOUT, VOUTC, VPASS, VEND; MVER $03
- *   5  + MCP-3 stage 2: VCLIP (register form $1C), PSKIP (wide form $28) */
+ *   5  + MCP-3 stage 2: VCLIP (register form $1C), PSKIP (wide form $28)
+ *   6  + MCP-4 stage 0 (src/mcp/MCP4.md; a proposal, not in the hardware):
+ *        the result buffer as a state memory of 2^sbits bytes that programs
+ *        read, the pointers P1-P4, EIN, EOUT, PSET, PGET, PIDX, VINW, VOUT's
+ *        and VOUTC's pointer, the window written; in programs the counters
+ *        C0-C3 with PCNT and PLOOP, and PJUMP; PSET with no pointer named
+ *        sets VINIDX and VFMT ("LSET") */
 #ifndef MCP_MODEL_H
 #define MCP_MODEL_H
 
@@ -57,8 +63,15 @@ enum {
     MCPW_VCROSS, MCPW_VNORM3,
     MCPW_MLOAD = 0x20, MCPW_MSTORE, MCPW_MXV, MCPW_MTXV, MCPW_MMUL,
     MCPW_VIN = 0x25, MCPW_VOUT, MCPW_VOUTC,                 /* MCP-3 */
-    MCPW_PSKIP = 0x28                                       /* (stage 2) */
+    MCPW_PSKIP = 0x28,                                      /* (stage 2) */
+    MCPW_EIN = 0x29, MCPW_PGET, MCPW_PIDX, MCPW_VINW, MCPW_EOUT,  /* MCP-4 */
+    MCPW_PCNT = 0x2E, MCPW_PLOOP, MCPW_PJUMP                /* MCP-4: loops and jumps */
 };
+/* memory form 15 (MCP-4): PSET */
+#define MCPM_PSET 15
+#define MCP_PSET_REL 0x80000000u                            /* each pointer named moves on by n */
+/* the state memory: at most 256 KB (the model's; MCP-3's is 32 KB) */
+#define MCP_SMEM_MAX (1 << 18)
 
 /* VOUT's formats (MCP3.md): FP32, its top half, s16 x 16 (12.4), u16 x 2^16,
  * s16, s32 x 2^16 (16.16); VOUTC's: u8 x 2^8 */
@@ -128,7 +141,11 @@ typedef struct {
     int      ln;
     /* the vertex path (stage 4 on) */
     uint8_t  vin[16384];            /* the vertex array (MRESET keeps it) */
-    uint8_t  vout[32768];           /* the result buffer: 1,024 entries of 32 bytes (kept too) */
+    uint8_t  vout[MCP_SMEM_MAX];    /* the result buffer: 1,024 entries of 32 bytes (kept too);
+                                       from stage 6 the state memory, 2^sbits bytes of it */
+    int      sbits;                 /* 15-18; 0 is 15 (mcp_reset keeps it, like the stage) */
+    uint32_t p[5];                  /* P1-P4: word addresses in the state memory (p[0] unused) */
+    uint16_t cnt[4], rld[4];        /* C0-C3: what is left of a loop, and what it starts from (12 bits; 0: 4,096) */
     uint16_t vinptr;                /* VINPTR: VINDATA's byte address, 14 bits */
     uint16_t vinidx;                /* VINIDX: the vertex VIN reads, a byte address, bits 1-0 0 */
     uint8_t  vfmt, vposexp;         /* VFMT (5 bits), VPOSEXP (4 bits) */
@@ -162,6 +179,8 @@ void mcp_vin_write(mcp_state *s, uint8_t byte);
 void mcp_vreg_write(mcp_state *s, int off, uint8_t v);
 uint8_t mcp_vreg_read(const mcp_state *s, int off);
 uint8_t mcp_window_read(const mcp_state *s, int off);
+/* stage 6: a byte written through the window */
+void mcp_window_write(mcp_state *s, int off, uint8_t v);
 /* a vertex format's size in bytes, a field's offset in it (0 position, 1
  * normal, 2 colour, 3 attributes; -1 if the format has none) */
 int mcp_vfmt_size(int fmt);

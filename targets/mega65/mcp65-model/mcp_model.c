@@ -154,8 +154,8 @@ uint32_t mcp_fma(uint32_t a, uint32_t b, uint32_t c, int rmode, uint8_t *flags)
 void mcp_reset(mcp_state *s)
 {
     static mcp_cmd keep[512];                       /* (MRESET keeps the program memory, */
-    static uint8_t vin[16384], vout[32768];         /*  the vertex array, the result buffer) */
-    int stage = s->stage;
+    static uint8_t vin[16384], vout[MCP_SMEM_MAX];  /*  the vertex array, the result buffer) */
+    int stage = s->stage, sbits = s->sbits;
     memcpy(keep, s->prog, sizeof keep);
     memcpy(vin, s->vin, sizeof vin);
     memcpy(vout, s->vout, sizeof vout);
@@ -164,6 +164,7 @@ void mcp_reset(mcp_state *s)
     memcpy(s->vin, vin, sizeof vin);
     memcpy(s->vout, vout, sizeof vout);
     s->stage = stage;
+    s->sbits = sbits;
     s->mplimit = 0x100000;
 }
 
@@ -224,11 +225,44 @@ uint32_t mcp_vout_conv(uint32_t v, int fmt, int rm, uint8_t *flags)
     return (uint32_t)n;
 }
 
-/* the result buffer: n bytes of v at the current entry's byte off */
-static void vout_put(mcp_state *s, int off, uint32_t v, int n)
+/* the state memory's size in bytes less one (stage 6; before it 32 KB) */
+static uint32_t smask(const mcp_state *s)
 {
+    return (1u << (s->stage >= 6 && s->sbits ? s->sbits : 15)) - 1;
+}
+
+/* the result buffer: n bytes of v at the current entry's byte off; from
+ * stage 6 with u = 1-4 at byte off from the word Pu points at instead (no
+ * wrap inside an entry then: only at the memory's end) */
+static void vout_put_u(mcp_state *s, int u, int off, uint32_t v, int n)
+{
+    if (u) {
+        uint32_t base = s->p[u] * 4 + (uint32_t)off;
+        for (int k = 0; k < n; k++) s->vout[(base + (uint32_t)k) & smask(s)] = (uint8_t)(v >> (8 * k));
+        return;
+    }
     int base = (s->vtxidx & 1023) * 32;
     for (int k = 0; k < n; k++) s->vout[base + ((off + k) & 31)] = (uint8_t)(v >> (8 * k));
+}
+
+static void vout_put(mcp_state *s, int off, uint32_t v, int n)
+{
+    vout_put_u(s, 0, off, v, n);
+}
+
+/* EIN Fd: the value at offset off (in the format's own size) from the word
+ * Pk points at. Formats: 0 FP32, 1 FP32's top half (the low half 0), 2 s16
+ * 12.4, 3 u16 x 2^-16. Every conversion is exact. */
+static uint32_t ein(const mcp_state *s, int k, int fmt, int off)
+{
+    uint32_t a = s->p[k] * 4 + (uint32_t)off * (fmt ? 2 : 4), w = 0;
+    for (int i = 0; i < (fmt ? 2 : 4); i++) w |= (uint32_t)s->vout[(a + (uint32_t)i) & smask(s)] << (8 * i);
+    switch (fmt) {
+    case 0: return w;
+    case 1: return w << 16;
+    case 2: return int_scaled((int16_t)w, 4);
+    default: return int_scaled((int32_t)w, 16);
+    }
 }
 
 /* VIN Vd, field t: X_OK or X_BAD */
@@ -263,6 +297,7 @@ static int exec_vin(mcp_state *s, int d, int t)
 
 enum { X_OK, X_EXIT, X_END, X_BAD };      /* exec_cmd: go on, PEXIT taken, PEND, a bad command */
 #define X_SKIP 16                         /* (+ n: PSKIP taken, n commands skipped) */
+#define X_JUMP 1024                       /* (+ the entry: PLOOP or PJUMP taken) */
 
 uint8_t mcp_clip_codes(const uint32_t v[4])
 {
@@ -299,6 +334,7 @@ static uint32_t dot(mcp_state *s, const uint32_t *a, int sa, const uint32_t *b, 
 static int exec_wide(mcp_state *s, int op, int r1, int r2)
 {
     int d = (r1 >> 4) & 15, a = r1 & 15, t = (r2 >> 4) & 15, rm = s->mctrl & 3;
+    int u = s->stage >= 6 ? r2 & 15 : 0;            /* (before MCP-4 the low four bits are not looked at) */
     uint32_t *vd = &s->f[4 * (d & 3)], *vs = &s->f[4 * (a & 3)], *vt = &s->f[4 * (t & 3)];
     uint32_t tmp[16];
     uint8_t fl = 0;
@@ -349,13 +385,36 @@ static int exec_wide(mcp_state *s, int op, int r1, int r2)
         if (exec_vin(s, d, t)) return X_BAD;
     } else if (s->stage >= 4 && op == MCPW_VOUT) {   /* Fs in format d at byte 2t */
         static const int width[MCPV_NFMT] = {4, 2, 2, 2, 2, 4};
-        if (d >= MCPV_NFMT || (width[d] == 4 && (t & 1))) return X_BAD;
+        if (d >= MCPV_NFMT || (width[d] == 4 && (t & 1)) || u > 4) return X_BAD;
         uint32_t v = mcp_vout_conv(s->f[a], d, rm, &fl);
         if (d == MCPV_F32HI) v >>= 16;
-        vout_put(s, 2 * t, v, width[d]);
+        vout_put_u(s, u, 2 * t, v, width[d]);
     } else if (s->stage >= 4 && op == MCPW_VOUTC) {  /* Vs as four bytes at byte 2t */
-        if (t & 1) return X_BAD;
-        for (int k = 0; k < 4; k++) vout_put(s, 2 * t + k, mcp_vout_conv(vs[k], MCPV_U8, rm, &fl), 1);
+        if ((t & 1) || u > 4) return X_BAD;
+        for (int k = 0; k < 4; k++) vout_put_u(s, u, 2 * t + k, mcp_vout_conv(vs[k], MCPV_U8, rm, &fl), 1);
+    } else if (s->stage >= 6 && op == MCPW_EIN) {    /* Fd = [Pk + (s << 4 | t)], k and the format in u */
+        s->f[d] = ein(s, (u & 3) + 1, u >> 2, a << 4 | t);
+    } else if (s->stage >= 6 && op == MCPW_EOUT) {   /* [Pk + (s << 4 | t)] = Fd: EIN's formats, written */
+        static const int vf[4] = {MCPV_F32, MCPV_F32HI, MCPV_S12_4, MCPV_U16};
+        int fmt = u >> 2, n = fmt ? 2 : 4;
+        uint32_t v = mcp_vout_conv(s->f[d], vf[fmt], rm, &fl);
+        uint32_t at = s->p[(u & 3) + 1] * 4 + (uint32_t)(a << 4 | t) * (uint32_t)n;
+        if (fmt == 1) v >>= 16;
+        for (int k = 0; k < n; k++) s->vout[(at + (uint32_t)k) & smask(s)] = (uint8_t)(v >> (8 * k));
+    } else if (s->stage >= 6 && op == MCPW_PCNT) {   /* Cd = and starts from (s << 8 | t << 4 | u) */
+        if (d > 3) return X_BAD;
+        s->cnt[d] = s->rld[d] = (uint16_t)(a << 8 | t << 4 | u);
+    } else if (s->stage >= 6 && op == MCPW_PGET) {   /* Pd = the 16-bit word at byte 2t of the record at VINIDX */
+        if (d < 1 || d > 4) return X_BAD;
+        int b = (s->vinidx + 2 * t) & 0x3FFF;
+        s->p[d] = ((uint32_t)s->vin[b] | (uint32_t)s->vin[(b + 1) & 0x3FFF] << 8) & (smask(s) >> 2);
+    } else if (s->stage >= 6 && op == MCPW_PIDX) {   /* Pd = Ps + int(Ft) (s 0: int(Ft) alone): Ft as VOUT's s16 */
+        if (d < 1 || d > 4 || a > 4) return X_BAD;
+        int32_t n = (int16_t)mcp_vout_conv(s->f[t], MCPV_S16, rm, &fl);
+        s->p[d] = ((a ? s->p[a] : 0) + (uint32_t)n) & (smask(s) >> 2);
+    } else if (s->stage >= 6 && op == MCPW_VINW) {   /* Fd = word t of the record at VINIDX, as it is */
+        if (t > 7) return X_BAD;
+        s->f[d] = vin_word(s, s->vinidx + 4 * t);
     } else if (s->stage >= 3 && op >= MCPW_MLOAD && op <= MCPW_MMUL) {
         switch (op) {
         case MCPW_MLOAD: memcpy(s->m, s->f, sizeof s->m); break;
@@ -438,10 +497,47 @@ static int exec_cmd(mcp_state *s, const mcp_cmd *c, int in_prog)
         if (s->stage >= 1 && m == MCPM_PRUN) {
             if (in_prog) r = X_BAD;                          /* (no nesting) */
             else run_program(s, c->v);
+        } else if (s->stage >= 6 && m == MCPM_PSET && !d) {
+            /* no pointer named: the list. VINIDX = bits 0-13 and VFMT = bits 16-20, or
+             * (bit 31) VINIDX moves on by bits 0-15, signed, and VFMT stays */
+            if (c->v & MCP_PSET_REL) {
+                if (c->v & 0x7FFF0000) r = X_BAD;
+                else s->vinidx = (uint16_t)((s->vinidx + (c->v & 0xFFFF)) & 0x3FFC);
+            } else if (c->v & 0xFFE0C000) r = X_BAD;
+            else {
+                s->vinidx = (uint16_t)(c->v & 0x3FFC);
+                s->vfmt = (uint8_t)((c->v >> 16) & 0x1F);
+            }
+        } else if (s->stage >= 6 && m == MCPM_PSET) {
+            /* the pointers in the mask d (bit k: P(k+1)) = n (bits 0-23, signed)
+             * + Ps (bits 24-26, 1-4), or + themselves (bit 31), or + nothing */
+            int ps = (c->v >> 24) & 7;
+            uint32_t n = (c->v & 0x00FFFFFF) | (c->v & 0x00800000 ? 0xFF000000u : 0);
+            if (ps > 4 || (c->v & 0x78000000) || (ps && (c->v & MCP_PSET_REL))) r = X_BAD;
+            else {
+                uint32_t src = ps ? s->p[ps] : 0;
+                for (int k = 0; k < 4; k++)
+                    if (d >> k & 1)
+                        s->p[k + 1] = ((c->v & MCP_PSET_REL ? s->p[k + 1] : src) + n) & (smask(s) >> 2);
+            }
         } else if (mem_core[m] < 0) r = X_BAD;
         else {
             core = mem_core[m];
             b = c->v;
+        }
+    } else if (c->form == 2 && s->stage >= 6 && (c->op == MCPW_PLOOP || c->op == MCPW_PJUMP)) {
+        /* in a program. PLOOP: Cd one less; not 0 yet: on at the entry (s << 8 | t << 4 | u);
+         * 0: Cd starts over and the program goes on. PJUMP: on at the entry if MCOND and d
+         * is not 0, or always if d is 0. */
+        int entry = (src << 8) | (int)(c->v & 0xFF);
+        if (entry > 511 || (c->op == MCPW_PLOOP && d > 3)) r = X_BAD;
+        else if (!in_prog) return X_OK;
+        else if (c->op == MCPW_PJUMP) return !d || (s->mcond & d) ? X_JUMP + entry : X_OK;
+        else {
+            s->cnt[d] = (uint16_t)((s->cnt[d] - 1) & 0xFFF);
+            if (s->cnt[d]) return X_JUMP + entry;
+            s->cnt[d] = s->rld[d];
+            return X_OK;
         }
     } else if (c->form == 2 && s->stage >= 5 && c->op == MCPW_PSKIP) {
         /* in a program: skip the next t commands if MCOND and (d << 4 | s) is not 0 */
@@ -486,6 +582,7 @@ static void run_program(mcp_state *s, uint32_t v)
             pc = start;
             continue;
         }
+        if (r >= X_JUMP) { pc = r - X_JUMP; continue; }
         if (r >= X_SKIP) pc += r - X_SKIP;
         pc++;
     }
@@ -607,8 +704,13 @@ void mcp_vreg_write(mcp_state *s, int off, uint8_t v)
     case 0x09: s->vposexp = v & 0x0F; break;
     case 0x0C: s->vtxidx = (uint16_t)((s->vtxidx & 0x300) | v); break;
     case 0x0D: s->vtxidx = (uint16_t)((s->vtxidx & 0x0FF) | (v & 3) << 8); break;
-    case 0x0E: s->vbank = v & 0x0F; break;
-    default: break;
+    case 0x0E: s->vbank = (uint8_t)(v & (smask(s) >> 11)); break;
+    default:                                        /* stage 6: P1-P4 at $010-$01F, 32 bits each */
+        if (s->stage >= 6 && off >= 0x10 && off <= 0x1F) {
+            int k = 1 + ((off - 0x10) >> 2), sh = 8 * (off & 3);
+            s->p[k] = ((s->p[k] & ~(0xFFu << sh)) | (uint32_t)v << sh) & (smask(s) >> 2);
+        }
+        break;
     }
 }
 
@@ -624,11 +726,19 @@ uint8_t mcp_vreg_read(const mcp_state *s, int off)
     case 0x0C: return (uint8_t)s->vtxidx;
     case 0x0D: return (uint8_t)(s->vtxidx >> 8);
     case 0x0E: return s->vbank;
-    default: return 0;
+    default:
+        if (s->stage >= 6 && off >= 0x10 && off <= 0x1F)
+            return (uint8_t)(s->p[1 + ((off - 0x10) >> 2)] >> (8 * (off & 3)));
+        return 0;
     }
+}
+
+void mcp_window_write(mcp_state *s, int off, uint8_t v)
+{
+    if (s->stage >= 6) s->vout[((uint32_t)s->vbank * 2048 + (uint32_t)(off & 0x7FF)) & smask(s)] = v;
 }
 
 uint8_t mcp_window_read(const mcp_state *s, int off)
 {
-    return s->vout[((s->vbank & 15) * 2048 + (off & 2047)) & 32767];
+    return s->vout[((uint32_t)s->vbank * 2048 + (uint32_t)(off & 2047)) & smask(s)];
 }

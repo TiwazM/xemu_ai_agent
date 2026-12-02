@@ -33,7 +33,8 @@ enum {
 	MCP65_X_EXIT,		// in a program: PEXIT taken
 	MCP65_X_END,		// in a program: PEND
 	MCP65_X_BAD,		// in a program: a reserved command (outside: ignored, MSTATUS bit 3)
-	MCP65_X_SKIP = 16	// + n, in a program: PSKIP taken, the next n commands are skipped
+	MCP65_X_SKIP = 16,	// + n, in a program: PSKIP taken, the next n commands are skipped
+	MCP65_X_JUMP = 1024	// + the entry, in a program: PLOOP or PJUMP taken
 };
 
 extern int     mcp65_model_exec    ( mcp_state *s, const mcp_cmd *c, int in_prog );

@@ -48,7 +48,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA */
 #include "mcp65_unit.h"
 
 #define MID_VALUE	0x4D	// "M"
-#define MVER_VALUE	0x03
+#define MVER_VALUE	0x04	// MCP-4 (stage 1: the state memory, pointers, loops)
 
 // Clocks from the clock a command is dispatched to the first clock a command that
 // needs its result can be (REFERENCE.md 11.2)
@@ -74,8 +74,16 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA */
 #define SEQ_VIN_COLOUR	8
 #define SEQ_VOUTC	6
 #define SEQ_VPASS	2	// + its words
-// A program: the clocks from a PRUN, a PEND or a taken PSKIP to the command after it
+// A program: the clocks from a PRUN, a PEND or a taken PSKIP, PLOOP or PJUMP to the command after it
 #define JUMP_CLOCKS	2
+// MCP-4 (mcp.vhdl's stage 1). A load: the address registered in the clock of the dispatch,
+// the block RAM's clock, its output register's, the write into F.
+#define LAT_LOAD	4	// EIN: Fd usable 4 clocks on, whatever the format
+#define LAT_VINW	3	// the vertex array's word
+#define LAT_PSET	1	// a pointer set or moved: usable the next clock
+#define LAT_PGET	3	// a pointer out of the vertex array
+#define LAT_PIDX	3	// a pointer from a number: the stores' converter, then the add
+#define LOAD_AFTER_STORE 3	// loads share the stores' port: no load while a store is on its way (two clocks to its data)
 
 #define QN		16	// the queue
 #define BIT(i)		(1U << ((i) & 15))
@@ -107,8 +115,12 @@ static uint64_t rdy_flags;	// ... MFLAGS has the flags of everything dispatched 
 static uint64_t it_free;	// ... the iterative unit can take another operation
 static uint64_t st_free;	// ... SETFLAGS can go: no store is in its first two clocks
 static uint64_t busy_end;	// ... nothing dispatched so far is unfinished any more
+static uint64_t rdy_p[5];	// ... a command that needs this pointer can be (P1-P4)
+static uint8_t  landed_f[16];	// this F register's last value came from a memory (EIN, VINW): it is written at a
+				// clock's end with nothing passing it on, so the register itself has it from rdy_f on
+static uint64_t st_last;	// the clock the last store was dispatched in (a sequence's: its last one's)
 // What a read gives until then: the value from before the command
-static uint32_t old_f[16], old_mint;
+static uint32_t old_f[16], old_mint, old_p[5];
 static uint8_t  old_cond, old_flags;
 
 // The program running (PRUN): the model's run_program(), a command at a time
@@ -138,6 +150,10 @@ struct cost_st {
 	uint8_t  lat;		// clocks until what it writes is in (0: it writes nothing that takes time)
 	uint8_t  seq;		// a sequence: clocks to the next command's dispatch (0: not one)
 	uint8_t  store;		// it puts bytes on their way to the result buffer
+	uint8_t  need_p, wr_p;	// MCP-4: pointers it needs in, pointers it writes (bit k: Pk)
+	uint8_t  lat_p;		// clocks until a pointer it writes is in
+	uint8_t  load;		// it reads the state memory: not while a store is on its way
+	uint8_t  lands;		// what it writes into F comes from a memory (see landed_f)
 };
 
 
@@ -176,7 +192,7 @@ static void core_cost ( struct cost_st *k, const int cop, const int d )
 // model's to say when it executes it: a reserved command takes its clock and no more.)
 static void cost_of ( struct cost_st *k, const mcp_cmd *c, const int in_prog )
 {
-	const int d = (c->regs >> 4) & 15, s = c->regs & 15, t = (c->v >> 4) & 15;
+	const int d = (c->regs >> 4) & 15, s = c->regs & 15, t = (c->v >> 4) & 15, u = c->v & 15;
 	memset(k, 0, sizeof *k);
 	if (c->form == 0) {
 		switch (c->op) {
@@ -227,6 +243,13 @@ static void cost_of ( struct cost_st *k, const mcp_cmd *c, const int in_prog )
 		if (m < 14) {		// (14 is PRUN: here only in a program, where it is a reserved command)
 			k->need = BIT(d);
 			core_cost(k, mem_core[m], d);
+		} else if (m == MCPM_PSET && d) {	// (d = 0, the list: at once)
+			const int ps = (c->v >> 24) & 7;
+			if (ps <= 4 && !(c->v & 0x78000000U) && !(ps && (c->v & MCP_PSET_REL))) {	// (else a reserved one)
+				k->wr_p = (uint8_t)(d << 1);
+				k->need_p = (uint8_t)((ps ? 1 << ps : 0) | k->wr_p);
+				k->lat_p = LAT_PSET;
+			}
 		}
 	} else if (c->form == 2) {
 		switch (c->op) {
@@ -270,19 +293,58 @@ static void cost_of ( struct cost_st *k, const mcp_cmd *c, const int in_prog )
 				}
 				break;
 			case MCPW_VOUT:		// the converter: nothing waits for it but SETFLAGS
-				if (d <= 5 && !((d == 0 || d == 5) && (t & 1))) {
+				if (d <= 5 && !((d == 0 || d == 5) && (t & 1)) && u <= 4) {
 					k->need = BIT(s);
 					k->wr_flags = 1;
 					k->store = 1;
+					k->need_p = (uint8_t)(u ? 1 << u : 0);
 				}
 				break;
 			case MCPW_VOUTC:
-				if (!(t & 1)) {
+				if (!(t & 1) && u <= 4) {
 					k->need = VMASK(s);
 					k->seq = SEQ_VOUTC;
 					k->wr_flags = 1;
 					k->store = 1;
+					k->need_p = (uint8_t)(u ? 1 << u : 0);
 				}
+				break;
+			case MCPW_EIN:		// a load: no core operation, Fd in four clocks
+				k->need = k->wr = BIT(d);
+				k->need_p = (uint8_t)(2 << (u & 3));
+				k->lat = LAT_LOAD;
+				k->load = k->lands = 1;
+				break;
+			case MCPW_EOUT:		// a store through the converter, as VOUT
+				k->need = BIT(d);
+				k->wr_flags = 1;
+				k->store = 1;
+				k->need_p = (uint8_t)(2 << (u & 3));
+				break;
+			case MCPW_PGET:
+				if (d >= 1 && d <= 4) {
+					k->need_p = k->wr_p = (uint8_t)(1 << d);
+					k->lat_p = LAT_PGET;
+				}
+				break;
+			case MCPW_PIDX:
+				if (d >= 1 && d <= 4 && s <= 4) {
+					k->need = BIT(t);
+					k->wr_flags = 1;
+					k->wr_p = (uint8_t)(1 << d);
+					k->need_p = (uint8_t)(k->wr_p | (s ? 1 << s : 0));
+					k->lat_p = LAT_PIDX;
+				}
+				break;
+			case MCPW_VINW:
+				if (t <= 7) {
+					k->need = k->wr = BIT(d);
+					k->lat = LAT_VINW;
+					k->lands = 1;
+				}
+				break;
+			case MCPW_PJUMP:	// (PCNT and PLOOP: at once)
+				k->need_cond = (uint8_t)(in_prog && d && !(s >> 1));
 				break;
 			default:
 				break;
@@ -349,7 +411,7 @@ static uint64_t clock_for ( const struct cost_st *k, uint64_t t )
 	uint16_t need = k->need_all ? ALL_F : k->need;
 	for (int r = 0; need; r++, need >>= 1)
 		if (need & 1)
-			t = max64(t, rdy_f[r] + k->settled);
+			t = max64(t, rdy_f[r] + (k->settled && !landed_f[r]));
 	if (k->need_cond || k->need_all)
 		t = max64(t, rdy_cond);
 	if (k->need_mint || k->need_all)
@@ -358,6 +420,11 @@ static uint64_t clock_for ( const struct cost_st *k, uint64_t t )
 		t = max64(t, st_free);
 	if (k->iter)
 		t = max64(t, it_free);
+	for (int p = 1; p <= 4; p++)
+		if ((k->need_p >> p) & 1)
+			t = max64(t, rdy_p[p]);
+	if (k->load)
+		t = max64(t, st_last + LOAD_AFTER_STORE);
 	return t;
 }
 
@@ -381,6 +448,7 @@ static int dispatch ( struct cost_st *k, const mcp_cmd *c, const int in_prog, co
 		if (wr & 1) {
 			old_f[r] = mcp.f[r];
 			rdy_f[r] = in;
+			landed_f[r] = k->lands;
 		}
 	if (k->wr_cond) {
 		old_cond = mcp.mcond;
@@ -398,14 +466,21 @@ static int dispatch ( struct cost_st *k, const mcp_cmd *c, const int in_prog, co
 		old_flags = mcp.mflags;
 		rdy_flags = t;
 	}
+	for (int p = 1; p <= 4; p++)
+		if ((k->wr_p >> p) & 1) {
+			old_p[p] = mcp.p[p];
+			rdy_p[p] = t + k->lat_p;
+			busy_end = max64(busy_end, rdy_p[p]);
+		}
 	if (k->iter)
 		it_free = t + k->lat;
 	t_free = t + (k->seq ? k->seq : 1);
-	busy_end = max64(busy_end, in + 1);
+	busy_end = max64(busy_end, in + !k->lands);
 	if (k->store) {		// (a sequence issues its last store two clocks before the next command can go)
 		const uint64_t last = k->seq ? t_free - 2 : t;
 		st_free = max64(st_free, last + LAT_STORE);
 		busy_end = max64(busy_end, last + LAT_STORE + 1);
+		st_last = max64(st_last, last);
 	}
 	return mcp65_model_exec(&mcp, c, in_prog);
 }
@@ -462,6 +537,9 @@ static void catch_up ( const uint64_t now )
 					prog_pc = prog_start;
 					t_free = t + JUMP_CLOCKS;
 				}
+			} else if (r >= MCP65_X_JUMP) {		// PLOOP, PJUMP: on at the entry
+				prog_pc = (unsigned int)(r - MCP65_X_JUMP);
+				t_free = t + JUMP_CLOCKS;
 			} else if (r >= MCP65_X_SKIP) {
 				prog_pc += r - MCP65_X_SKIP + 1;
 				if (prog_pc > 511)		// past the last entry: it ends in this command's clock
@@ -529,7 +607,9 @@ static void reset ( const uint64_t now )
 	q_head = q_count = 0;
 	prog = prog_abort = 0;
 	memset(rdy_f, 0, sizeof rdy_f);
-	rdy_cond = rdy_mint = rdy_flags = it_free = st_free = busy_end = 0;
+	memset(rdy_p, 0, sizeof rdy_p);
+	memset(landed_f, 0, sizeof landed_f);
+	rdy_cond = rdy_mint = rdy_flags = it_free = st_free = busy_end = st_last = 0;
 	t_free = now + 1;
 }
 
@@ -548,6 +628,11 @@ uint8_t mcp65_unit_read ( const uint64_t now, const unsigned int addr )
 	const unsigned int sa = addr & 0xFF;
 	switch ((addr >> 8) & 7) {
 		case 0:					// the vertex page (VINDATA reads 0)
+			if (sa >= 0x10 && sa <= 0x1F) {	// a pointer whose value is still to come: the old one
+				const int p = 1 + ((sa - 0x10) >> 2);
+				if (now < rdy_p[p])
+					return (uint8_t)(old_p[p] >> (8 * (sa & 3)));
+			}
 			return mcp_vreg_read(&mcp, sa);
 		case 1:					// the control page
 			switch (sa) {
@@ -597,7 +682,7 @@ uint8_t mcp65_unit_read ( const uint64_t now, const unsigned int addr )
 			if (sa < 0x40) {
 				if (!(sa & 3)) {
 					const int r = sa >> 2;
-					const uint32_t v = now <= rdy_f[r] ? old_f[r] : mcp.f[r];
+					const uint32_t v = now + landed_f[r] <= rdy_f[r] ? old_f[r] : mcp.f[r];
 					for (int k = 0; k < 4; k++)
 						f_latch[k] = (uint8_t)(v >> (8 * k));
 					return f_latch[0];
@@ -697,7 +782,10 @@ void mcp65_unit_write ( const uint64_t now, const unsigned int addr, const uint8
 			else
 				mem_buf[addr & 3] = data;
 			break;
-		default:				// $300-$3FF, and the window: nothing
+		case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15:
+			mcp_window_write(&mcp, addr & 0x7FF, data);	// MCP-4: the window is written too
+			break;
+		default:				// $300-$3FF: nothing
 			break;
 	}
 }
@@ -712,7 +800,8 @@ unsigned int mcp65_unit_overruns ( void )
 void mcp65_unit_init ( void )
 {
 	memset(&mcp, 0, sizeof mcp);
-	mcp.stage = 5;		// the whole unit, MCP-3
+	mcp.stage = 6;		// the whole unit, MCP-4 stage 1
+	mcp.sbits = 17;		// its state memory: 128 KB
 	memset(f_latch, 0, sizeof f_latch);
 	memset(mint_latch, 0, sizeof mint_latch);
 	memset(mpread_latch, 0, sizeof mpread_latch);

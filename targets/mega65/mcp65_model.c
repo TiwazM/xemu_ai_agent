@@ -24,7 +24,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA */
 #include "mcp65_model.h"
 
 _Static_assert(MCP65_X_OK == X_OK && MCP65_X_EXIT == X_EXIT && MCP65_X_END == X_END
-	&& MCP65_X_BAD == X_BAD && MCP65_X_SKIP == X_SKIP, "the model's result codes have changed");
+	&& MCP65_X_BAD == X_BAD && MCP65_X_SKIP == X_SKIP && MCP65_X_JUMP == X_JUMP, "the model's result codes have changed");
 
 int mcp65_model_exec ( mcp_state *s, const mcp_cmd *c, int in_prog )
 {

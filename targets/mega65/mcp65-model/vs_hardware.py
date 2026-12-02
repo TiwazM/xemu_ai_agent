@@ -48,8 +48,8 @@ def mem(mf, d, v):
     return bytes((0x80 + mf, d << 4)) + (struct.pack("<f", v) if isinstance(v, float) else struct.pack("<I", v))
 
 
-def wide(op, d, s, t):
-    return bytes((0x90, op, d << 4 | s, t << 4))
+def wide(op, d, s, t, u=0):             # (u: MCP-4's fourth field)
+    return bytes((0x90, op, d << 4 | s, t << 4 | u))
 
 
 def bus(stream):
@@ -144,7 +144,7 @@ def main():
         d = os.path.join(tmp, "sim")
         os.makedirs(d, exist_ok=True)
         vhdl = os.path.join(src, "vhdl")
-        for step in (("-a", *[os.path.join(vhdl, f) for f in ("mcp_ram.vhdl", "mcp_fpu.vhdl", "mcp.vhdl")],
+        for step in (("-a", *[os.path.join(vhdl, f) for f in ("mcp_ram.vhdl", "mcp_sram.vhdl", "mcp_fpu.vhdl", "mcp.vhdl")],
                       os.path.join(src, "mcp", "sim", "tb_mcp.vhdl")),
                      ("-e", "tb_mcp", f"-gSCRIPT={script}", "-gFASTBUS=1")):
             sh("nvc", "--std=2008", *step, cwd=d)
@@ -203,6 +203,59 @@ def main():
             ("FTOI F3, VNORM3 V2", r(0x10, 0, 3) + w(0x18, 2, 2, 2)),
             ("FDIV F1, F3, VNORM3 of a zero vector", m(0, 8, 0) + m(0, 9, 0) + m(0, 10, 0) + r(5, 1, 3) + w(0x18, 2, 2, 2)),
         )]
+        # MCP-4: the state memory, pointers, loops (EIN $29, PGET $2A, PIDX $2B, VINW $2C, EOUT $2D,
+        # PCNT $2E, PLOOP $2F, PJUMP $30; PSET memory form 15). The entries are where s.program(0, ..) puts them.
+        ps = lambda mask, v: m(15, mask, v)
+        progs += [(n, 0x1F, p) for n, p in (
+            ("EIN F1", w(0x29, 1, 0, 0, 0)),
+            ("EIN F1, four in a row", w(0x29, 1, 0, 0, 0) * 4),
+            ("EIN into four registers", w(0x29, 1, 0, 0, 0) + w(0x29, 2, 0, 1, 1) + w(0x29, 3, 0, 2, 9) + w(0x29, 4, 1, 0, 14)),
+            ("EIN F1, FADD on it", w(0x29, 1, 0, 0, 0) + r(1, 2, 1)),
+            ("EIN F1, MLOAD", w(0x29, 1, 0, 0, 0) + w(0x20, 0, 0, 0)),
+            ("EIN F1, VCLIP V0", w(0x29, 1, 0, 0, 0) + r(0x1C, 0, 0)),
+            ("EOUT F1", w(0x2D, 1, 0, 0, 0)),
+            ("EOUT, four in a row", w(0x2D, 1, 0, 0, 0) + w(0x2D, 2, 0, 1, 5) + w(0x2D, 3, 0, 2, 10) + w(0x2D, 4, 0, 3, 15)),
+            ("EOUT, EIN (a load after a store)", w(0x2D, 1, 0, 0, 0) + w(0x29, 2, 0, 0, 0)),
+            ("EOUT, FMOVE, EIN", w(0x2D, 1, 0, 0, 0) + r(0, 5, 6) + w(0x29, 2, 0, 0, 0)),
+            ("EOUT, 2 FMOVE, EIN", w(0x2D, 1, 0, 0, 0) + r(0, 5, 6) * 2 + w(0x29, 2, 0, 0, 0)),
+            ("EOUT, 3 FMOVE, EIN", w(0x2D, 1, 0, 0, 0) + r(0, 5, 6) * 3 + w(0x29, 2, 0, 0, 0)),
+            ("FADD F1, EOUT F1", r(1, 1, 2) + w(0x2D, 1, 0, 0, 0)),
+            ("VOUT through P2", w(0x26, 0, 1, 2, 2)),
+            ("VOUT through P2, EIN", w(0x26, 0, 1, 2, 2) + w(0x29, 3, 0, 1, 1)),
+            ("VOUTC through P3, EIN", w(0x27, 0, 1, 0, 3) + w(0x29, 3, 0, 0, 2)),
+            ("VCLIP, EIN", r(0x1C, 0, 1) + w(0x29, 3, 0, 0, 0)),
+            ("PSET P1", ps(1, 5)),
+            ("PSET P1 moved on, four in a row", ps(1, 0x80000002) * 4),
+            ("PSET P1-P4 moved on, EIN through P3", ps(15, 0x80000001) + w(0x29, 1, 0, 0, 2)),
+            ("PSET P2 from P1, EOUT through P2", ps(2, 0x01000004) + w(0x2D, 1, 0, 0, 1)),
+            ("PSET, a reserved one", ps(1, 0x40000000)),
+            ("the list set", ps(0, 0x00030010)),
+            ("the list moved on, VINW", ps(0, 0x80000004) + w(0x2C, 1, 0, 1)),
+            ("PGET P1", w(0x2A, 1, 0, 0)),
+            ("PGET P1, EIN through it", w(0x2A, 1, 0, 0) + w(0x29, 2, 0, 0, 0)),
+            ("PGET P1, EOUT through it", w(0x2A, 1, 0, 1) + w(0x2D, 2, 0, 0, 0)),
+            ("PGET P1, PSET P1 moved on", w(0x2A, 1, 0, 0) + ps(1, 0x80000001)),
+            ("PGET P1, PGET P2, EIN, EIN", w(0x2A, 1, 0, 0) + w(0x2A, 2, 0, 1) + w(0x29, 3, 0, 0, 0) + w(0x29, 4, 0, 0, 1)),
+            ("PGET P1, PSET P2 from P1", w(0x2A, 1, 0, 0) + ps(2, 0x01000000)),
+            ("PIDX P2 from P1 and F3", w(0x2B, 2, 1, 3)),
+            ("PIDX P2, EIN through it", w(0x2B, 2, 0, 3) + w(0x29, 1, 0, 0, 1)),
+            ("FADD F3, PIDX on it, EIN", r(1, 3, 4) + w(0x2B, 2, 1, 3) + w(0x29, 1, 0, 0, 1)),
+            ("PIDX P2, VOUT through it", w(0x2B, 2, 0, 3) + w(0x26, 0, 1, 0, 2)),
+            ("PIDX of a NaN", m(0, 3, 0x7FC00000) + w(0x2B, 2, 0, 3)),
+            ("VINW F1", w(0x2C, 1, 0, 0)),
+            ("VINW F1, FADD on it", w(0x2C, 1, 0, 2) + r(1, 2, 1)),
+            ("VINW, four in a row", w(0x2C, 1, 0, 0) + w(0x2C, 2, 0, 1) + w(0x2C, 3, 0, 2) + w(0x2C, 4, 0, 3)),
+            ("VINW F1, MSTORE", w(0x2C, 1, 0, 0) + w(0x21, 0, 0, 0)),
+            ("PCNT", w(0x2E, 0, 0, 0, 3)),
+            ("PCNT 3, FADD, PLOOP back to it", w(0x2E, 0, 0, 0, 3) + r(1, 1, 2) + w(0x2F, 0, 0, 0, 1)),
+            ("PCNT 2, PCNT 3, two loops, one in the other",
+             w(0x2E, 0, 0, 0, 3) + w(0x2E, 1, 0, 0, 2) + r(1, 1, 2) + w(0x2F, 0, 0, 0, 2) + r(1, 3, 4) + w(0x2F, 1, 0, 0, 2)),
+            ("PLOOP, a reserved one", w(0x2F, 5, 0, 0, 0)),
+            ("FCMP, PJUMP taken over 2", r(7, 1, 2) + w(0x30, 7, 0, 0, 4) + r(1, 3, 4) + r(1, 5, 6)),
+            ("FCMP, PJUMP not taken", r(7, 1, 2) + w(0x30, 8, 0, 0, 4) + r(1, 3, 4) + r(1, 5, 6)),
+            ("PJUMP always", w(0x30, 0, 0, 0, 2) + r(1, 3, 4)),
+            ("FDIV, FCMP on it, PJUMP", r(5, 1, 2) + r(7, 1, 3) + w(0x30, 7, 0, 0, 4) + r(1, 3, 4)),
+        )]
         s = Script()
         s.w(0x107, 0)
         for name, vfmt, p in progs:
@@ -242,6 +295,20 @@ def main():
             ("VOUTC by the stream", [(0x120, b) for b in w(0x27, 0, 1, 0)]),
             ("VCLIP, FTOI16, FXCHG", bus(r(0x1C, 6, 8) + r(0x12, 12, 7) + r(0x14, 3, 14))),
             ("VOUTC, MPABORT with no program", bus(w(0x27, 14, 0, 0)) + [(0x12D, 0)]),
+            ("EIN", bus(w(0x29, 1, 0, 0, 0))),
+            ("EIN, an integer format", bus(w(0x29, 1, 0, 3, 9))),
+            ("EOUT", bus(w(0x2D, 1, 0, 0, 0))),
+            ("EOUT, EIN", bus(w(0x2D, 1, 0, 0, 0) + w(0x29, 2, 0, 0, 0))),
+            ("VOUT through P2", bus(w(0x26, 0, 1, 2, 2))),
+            ("PSET", bus(m(15, 3, 7))),
+            ("the list set", bus(m(15, 0, 0x00030010))),
+            ("PGET", bus(w(0x2A, 1, 0, 0))),
+            ("PGET, EIN through it", bus(w(0x2A, 1, 0, 0) + w(0x29, 2, 0, 0, 0))),
+            ("PIDX", bus(w(0x2B, 2, 1, 3))),
+            ("VINW", bus(w(0x2C, 1, 0, 0))),
+            ("PCNT", bus(w(0x2E, 0, 0, 0, 3))),
+            ("PLOOP outside a program", bus(w(0x2F, 0, 0, 0, 0))),
+            ("PRUN, PCNT 3 and a loop of FADD", bus(m(14, 0, 1 << 16 | 120))),
         )]
         delays = [0] + list(range(2, 16)) + [20, 24, 30, 40, 60, 66, 70, 75, 80]
         s = Script()
@@ -249,6 +316,7 @@ def main():
         s.program(100, r(0x19, 0, 0))
         s.program(110, r(1, 1, 2) + r(0x19, 0, 0))
         s.program(510, r(1, 1, 2) + r(1, 3, 4))
+        s.program(120, w(0x2E, 0, 0, 0, 3) + r(1, 1, 2) + w(0x2F, 0, 0, 7, 9) + r(0x19, 0, 0))    # (PLOOP to entry 121)
         for name, ws, vfmt in cmds:
             for dl in delays:
                 s.registers(vfmt)
@@ -277,7 +345,7 @@ def main():
 
     # ---- random scripts: every read, and (--sim) the clock at every wait's end
     for seed in seeds:
-        body = sh(gen, seed, ncmd, "5", ok=True).splitlines()
+        body = sh(gen, seed, ncmd, "6", ok=True).splitlines()
         body = [line for line in body if line and line[0] in "WRIOA"]
         lines = ["T"]
         for line in body:
