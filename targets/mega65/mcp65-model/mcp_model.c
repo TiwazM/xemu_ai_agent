@@ -154,18 +154,29 @@ uint32_t mcp_fma(uint32_t a, uint32_t b, uint32_t c, int rmode, uint8_t *flags)
 void mcp_reset(mcp_state *s)
 {
     static mcp_cmd keep[512];                       /* (MRESET keeps the program memory, */
-    static uint8_t vin[16384], vout[MCP_SMEM_MAX];  /*  the vertex array, the result buffer) */
+    static uint8_t vin[16384], vout[MCP_SMEM_MAX];  /*  the vertex array, the result buffer, */
+    static uint32_t ctab[32768], cattr[8];          /*  the cell unit's table and records) */
     int stage = s->stage, sbits = s->sbits;
     memcpy(keep, s->prog, sizeof keep);
     memcpy(vin, s->vin, sizeof vin);
     memcpy(vout, s->vout, sizeof vout);
+    memcpy(ctab, s->ctab, sizeof ctab);
+    memcpy(cattr, s->cattr, sizeof cattr);
     memset(s, 0, sizeof *s);
     memcpy(s->prog, keep, sizeof keep);
     memcpy(s->vin, vin, sizeof vin);
     memcpy(s->vout, vout, sizeof vout);
+    memcpy(s->ctab, ctab, sizeof ctab);
+    memcpy(s->cattr, cattr, sizeof cattr);
     s->stage = stage;
     s->sbits = sbits;
     s->mplimit = 0x100000;
+    s->cset[MCPC_WORDS] = 40;                       /* 160 x 100 cells by rows */
+    s->cset[MCPC_PAIRS] = 50;
+    s->cset[MCPC_STRIDE] = 40;
+    s->cset[MCPC_SEL] = MCPC_RARE << 4;             /* a coin, a coin, a rare bit */
+    s->cset[MCPC_RATE] = 0x444;                     /* 1 in 16 */
+    s->cgen = MCPC_SEED;
 }
 
 /* ---- the vertex path (stage 4) ---- */
@@ -330,6 +341,98 @@ static uint32_t dot(mcp_state *s, const uint32_t *a, int sa, const uint32_t *b, 
     return d;
 }
 
+/* ---- the cell unit (stage 7; MCP4.md, "Stage 3") ---- */
+
+/* which old cell each new cell's five bits come from: the 24 orders of
+ * (0, 1, 2, 3), the smallest first; a number above 23 is 0 (each its own) */
+static const uint8_t cperm[24][4] = {
+    {0,1,2,3}, {0,1,3,2}, {0,2,1,3}, {0,2,3,1}, {0,3,1,2}, {0,3,2,1},
+    {1,0,2,3}, {1,0,3,2}, {1,2,0,3}, {1,2,3,0}, {1,3,0,2}, {1,3,2,0},
+    {2,0,1,3}, {2,0,3,1}, {2,1,0,3}, {2,1,3,0}, {2,3,0,1}, {2,3,1,0},
+    {3,0,1,2}, {3,0,2,1}, {3,1,0,2}, {3,1,2,0}, {3,2,0,1}, {3,2,1,0}
+};
+
+static int cnum(int v) { return v ? v : 4096; }
+
+/* the five bits of a cell that has just become material m */
+static int cborn(const mcp_state *s, int m, int v, int rnd)
+{
+    const uint32_t r = s->cattr[m];
+    switch (r >> 5 & 3) {
+    case 1: return (int)(r & 31);
+    case 2: return rnd & (int)(r & 31);
+    default: return v;
+    }
+}
+
+/* one step of the region whose first word is p: the cut 0 or 1, the flag */
+static void cell_step(mcp_state *s, uint32_t p, int cut, int flag)
+{
+    const int lines = 2 * cnum(s->cset[MCPC_PAIRS]), cells = 4 * cnum(s->cset[MCPC_WORDS]);
+    const uint32_t stride = 4 * (uint32_t)cnum(s->cset[MCPC_STRIDE]), mask = smask(s);
+    for (int li = cut; li + 1 < lines - cut; li += 2)
+        for (int ce = cut; ce + 1 < cells - cut; ce += 2) {
+            const uint32_t base = 4 * p + (uint32_t)li * stride + (uint32_t)ce;
+            const uint32_t at[4] = { base & mask, (base + 1) & mask, (base + stride) & mask, (base + stride + 1) & mask };
+            uint8_t old[4], now[4];
+            uint32_t x = s->cgen, k = 0;
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            s->cgen = x;
+            for (int j = 0; j < 4; j++) { old[j] = s->vout[at[j]]; k |= (uint32_t)(old[j] & 7) << (3 * j); }
+            for (int j = 0; j < 3; j++) {               /* byte j of the generator belongs to bit 12 + j */
+                const uint32_t byte = x >> (8 * j) & 0xFF;
+                const int n = s->cset[MCPC_RATE] >> (4 * j) & 7;
+                int b;
+                switch (s->cset[MCPC_SEL] >> (2 * j) & 3) {
+                case MCPC_COIN: b = (int)(byte >> 7); break;
+                case MCPC_RARE: b = !(byte & ((1u << n) - 1)); break;
+                case MCPC_CUT: b = cut; break;
+                default: b = flag; break;
+                }
+                k |= (uint32_t)b << (12 + j);
+            }
+            const uint32_t e = s->ctab[k];
+            const int pn = (int)(e >> 12 & 31), ev = (int)(e >> 17 & 1), rnd = (int)(x >> 24 & 31);
+            const uint8_t *from = cperm[pn < 24 ? pn : 0];
+            int changed = 0;
+            for (int j = 0; j < 4; j++) {
+                int m = (int)(e >> (3 * j) & 7), v = old[from[j]] >> 3;
+                if (m != (old[from[j]] & 7)) {
+                    v = cborn(s, m, v, rnd);            /* it became something else */
+                } else {
+                    const uint32_t r = s->cattr[m];
+                    const int what = (int)(r >> (ev ? 10 : 8) & 3);
+                    if (what == 1 || what == 2) {
+                        const int bound = what == 1 ? 0 : 31, next = (int)(r >> (what == 1 ? 12 : 16) & 7);
+                        if (v != bound) v += what == 1 ? -1 : 1;
+                        else if (next != m) { m = next; v = cborn(s, m, v, rnd); }
+                    }
+                }
+                now[j] = (uint8_t)(m | v << 3);
+                changed |= now[j] != old[j];
+            }
+            for (int j = 0; j < 4; j++) s->vout[at[j]] = now[j];
+            if (changed && s->cchanged < 0xFFFF) s->cchanged++;
+        }
+}
+
+uint32_t mcp_cstep_accesses(const mcp_state *s, int regs1, int regs2)
+{
+    const int n = regs2 & 255 ? regs2 & 255 : 256, cut = regs1 & 1;
+    const uint32_t words = (uint32_t)cnum(s->cset[MCPC_WORDS]), pairs = (uint32_t)cnum(s->cset[MCPC_PAIRS]);
+    const uint32_t odd = (uint32_t)(cut ? (n + 1) / 2 : n / 2);       /* steps with the cut a cell on */
+    return 4 * words * (pairs * (uint32_t)n - odd);
+}
+
+/* a small whole number as FP32: exact */
+static uint32_t csmall(int v)
+{
+    int e = 0;
+    if (!v) return 0;
+    while (v >> (e + 1)) e++;
+    return (uint32_t)(127 + e) << 23 | (((uint32_t)v << (23 - e)) & 0x7FFFFF);
+}
+
 /* a wide form: X_OK, or X_BAD for a reserved one (or one the stage lacks) */
 static int exec_wide(mcp_state *s, int op, int r1, int r2)
 {
@@ -415,6 +518,32 @@ static int exec_wide(mcp_state *s, int op, int r1, int r2)
     } else if (s->stage >= 6 && op == MCPW_VINW) {   /* Fd = word t of the record at VINIDX, as it is */
         if (t > 7) return X_BAD;
         s->f[d] = vin_word(s, s->vinidx + 4 * t);
+    } else if (s->stage >= 7 && op == MCPW_CSET) {   /* cell register d = (s << 8 | t << 4 | u) */
+        static const uint16_t keep[MCPC_NSET] = {0xFFF, 0xFFF, 0xFFF, 0x3F, 0x777};
+        if (d >= MCPC_NSET) return X_BAD;
+        s->cset[d] = (uint16_t)((a << 8 | t << 4 | u) & keep[d]);
+    } else if (s->stage >= 7 && op == MCPW_CSTEP) {  /* the region at Pd, (t << 4 | u) steps; s: the first cut, the flag */
+        if (d < 1 || d > 4 || (a & 12)) return X_BAD;
+        const int n = (t << 4 | u) ? (t << 4 | u) : 256;
+        s->cchanged = 0;
+        for (int i = 0; i < n; i++) cell_step(s, s->p[d], (a ^ i) & 1, a >> 1 & 1);
+        s->mcond = s->cchanged ? 4 : 2;             /* as FCMP of the changed blocks against 0 */
+    } else if (s->stage >= 7 && (op == MCPW_CIN || op == MCPW_COUT)) {
+        /* the cell int(Ft) bytes on from the word Ps points at; u: 0 its material, 1 the whole byte, 2 its five bits.
+         * CIN: Fd = that; COUT: that = Fd, held to what fits */
+        static const int top[3] = {7, 255, 31};
+        if (a < 1 || a > 4 || u > 2) return X_BAD;
+        const int32_t n = (int16_t)mcp_vout_conv(s->f[t], MCPV_S16, rm, &fl);
+        const uint32_t at = (s->p[a] * 4 + (uint32_t)n) & smask(s);
+        const uint8_t c = s->vout[at];
+        if (op == MCPW_CIN) {
+            s->f[d] = csmall(u == 0 ? c & 7 : u == 1 ? c : c >> 3);
+        } else {
+            int32_t v = (int16_t)mcp_vout_conv(s->f[d], MCPV_S16, rm, &fl);
+            if (v < 0) { v = 0; fl |= MCP_FL_INVALID; }
+            if (v > top[u]) { v = top[u]; fl |= MCP_FL_INVALID; }
+            s->vout[at] = (uint8_t)(u == 0 ? (c & 0xF8) | v : u == 1 ? v : (c & 7) | v << 3);
+        }
     } else if (s->stage >= 3 && op >= MCPW_MLOAD && op <= MCPW_MMUL) {
         switch (op) {
         case MCPW_MLOAD: memcpy(s->m, s->f, sizeof s->m); break;
@@ -709,6 +838,23 @@ void mcp_vreg_write(mcp_state *s, int off, uint8_t v)
         if (s->stage >= 6 && off >= 0x10 && off <= 0x1F) {
             int k = 1 + ((off - 0x10) >> 2), sh = 8 * (off & 3);
             s->p[k] = ((s->p[k] & ~(0xFFu << sh)) | (uint32_t)v << sh) & (smask(s) >> 2);
+        } else if (s->stage >= 7 && off >= 0x20 && off <= 0x21) {      /* stage 7, the cell page: CTPTR */
+            int sh = 8 * (off & 1);
+            s->ctptr = (uint16_t)(((s->ctptr & ~(0xFFu << sh)) | (uint32_t)v << sh) & 0x7FFF);
+            s->ctn = 0;
+        } else if (s->stage >= 7 && off >= 0x24 && off <= 0x27) {      /* CTDATA: four bytes an entry, one port */
+            s->ctbuf[s->ctn++] = v;
+            if (s->ctn == 4) {
+                s->ctab[s->ctptr] = ((uint32_t)s->ctbuf[0] | (uint32_t)s->ctbuf[1] << 8 | (uint32_t)s->ctbuf[2] << 16) & MCPC_ENTRY;
+                s->ctptr = (uint16_t)((s->ctptr + 1) & 0x7FFF);
+                s->ctn = 0;
+            }
+        } else if (s->stage >= 7 && off >= 0x28 && off <= 0x2B) {      /* CSEED */
+            int sh = 8 * (off & 3);
+            s->cgen = (s->cgen & ~(0xFFu << sh)) | (uint32_t)v << sh;
+        } else if (s->stage >= 7 && off >= 0x40 && off <= 0x5F) {      /* the materials' records */
+            int m = (off - 0x40) >> 2, sh = 8 * (off & 3);
+            s->cattr[m] = ((s->cattr[m] & ~(0xFFu << sh)) | (uint32_t)v << sh) & MCPC_ATTR;
         }
         break;
     }
@@ -729,6 +875,14 @@ uint8_t mcp_vreg_read(const mcp_state *s, int off)
     default:
         if (s->stage >= 6 && off >= 0x10 && off <= 0x1F)
             return (uint8_t)(s->p[1 + ((off - 0x10) >> 2)] >> (8 * (off & 3)));
+        if (s->stage >= 7 && off >= 0x20 && off <= 0x5F) {              /* the cell page */
+            if (off <= 0x21) return (uint8_t)(s->ctptr >> (8 * (off & 1)));
+            if (off >= 0x24 && off <= 0x27) return (uint8_t)(s->ctab[s->ctptr] >> (8 * (off & 3)));
+            if (off >= 0x28 && off <= 0x2B) return (uint8_t)(s->cgen >> (8 * (off & 3)));
+            if (off >= 0x2C && off <= 0x2D) return (uint8_t)(s->cchanged >> (8 * (off - 0x2C)));
+            if (off >= 0x30 && off <= 0x39) return (uint8_t)(s->cset[(off - 0x30) >> 1] >> (8 * (off & 1)));
+            if (off >= 0x40) return (uint8_t)(s->cattr[(off - 0x40) >> 2] >> (8 * (off & 3)));
+        }
         return 0;
     }
 }

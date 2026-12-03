@@ -8,12 +8,12 @@ be developed and tested without the board. What a program sees of the unit
 is described in its hardware reference, `src/mcp/REFERENCE.md` in the
 M65-MCP's repository (TiwazM/m65-mcp).
 
-The unit emulated is MCP-4's first stage (MVER at `$FFDF102` reads `$04`):
-MCP-3 as the released cores up to v1.2 have it, and software for it runs
-unchanged, plus a state memory of 128 KB that programs read and write
-through four pointers, and loops and jumps in programs. Those are
-described in `src/mcp/MCP4.md` there ("The design"), until the reference
-has them.
+The unit emulated is MCP-4 (MVER at `$FFDF102` reads `$04`): MCP-3 as the
+released cores up to v1.2 have it, and software for it runs unchanged,
+plus a state memory of 128 KB that programs read and write through four
+pointers, loops and jumps in programs (the reference's section 15), and
+the cell unit, which steps a grid of cells in that memory by a table of
+rules a program loads (its section 16). No released core has MCP-4 yet.
 
 It is on by default; `-nomcp` leaves `$FFDF000` undecoded, as on a stock
 MEGA65 (MID at `$FFDF101` then does not read `$4D`).
@@ -61,16 +61,21 @@ to, counted from the CPU's and the DMA's cycles.
 `vs_hardware.py` runs the unit alone, without Xemu, beside the hardware's
 VHDL in simulation, on the same bus scripts:
 
-- 228 programs (every command alone and four in a row, and mixes that wait
+- 306 programs (every command alone and four in a row, and mixes that wait
   for each other, for the divider, for MCOND, for stores, for a pointer,
-  for a load after a store): the same clocks a pass as the hardware, all
-  228
-- the clock in which MSTATUS first says idle, after each of 99 kinds of
+  for a load after a store, for the cell unit): the same clocks a pass as
+  the hardware, all 306
+- the clock in which MSTATUS first says idle, after each of 123 kinds of
   command, probed at 24 delays: the hardware's, all of them
 - random scripts of 3,000 commands (the M65-MCP's own test generator):
   every read identical, and every wait ending in the hardware's clock (46
-  scripts, about 34,000 waits, with MCP-3; with MCP-4's commands in them
-  three scripts so far, 2,622 waits)
+  scripts, about 34,000 waits, with MCP-3; with MCP-4's first stage three
+  scripts, 2,622 waits; with the cell unit's commands in them eight
+  scripts, 8,723 waits)
+
+The cell unit's part was tried the other way round as well: each of its
+six timing constants and two rules in `mcp65_unit.c` put wrong by one
+clock, and every one of those was told by these checks.
 
 In Xemu itself the M65-MCP's own tests pass as they do on a MEGA65 R6: its
 board test (89,766 reads over three scripts, identical to the model's),
@@ -79,7 +84,13 @@ the six SDK examples, the vertex program test and both display demos
 commands (89,474 reads over three scripts), 40 frames of a particle scene
 that uses the pointers and the loops (its state identical to the model's,
 its times those of the R6 to about 1%), and again the six SDK examples,
-the vertex program test and the ROOM demo. The SDK's `async` example, which reads a register too
+the vertex program test and the ROOM demo. With the cell unit: the board
+test with its commands (95,501 reads over three scripts), a scene of
+cells and particles (16,776 reads of its state identical to the model's,
+its times those of the R6 to a tick of the CIA's clock), the CELLS demo
+(its grid and frame buffer the host's at seven stops, in PAL and NTSC),
+and again PARTICLES, SMOKE, the vertex program test and the SDK's
+examples, now eight. The SDK's `async` example, which reads a register too
 early and overruns the queue through a DMA job on purpose, prints the same
 on the board and here, down to how many of 64 divides survive (29).
 

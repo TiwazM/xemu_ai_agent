@@ -14,7 +14,8 @@ gives. Default seeds 1 2 3, 3,000 commands each (NCMD=n for more).
 compared:
   - programs: every command alone in a pass and four in a row (the list
     of the M65-MCP's demo/vtime), and mixes that wait for each other, for
-    the divider, for MCOND, for stores: clocks a pass over 1,000 passes
+    the divider, for MCOND, for stores, for MCP-4's memory and its cell
+    unit: clocks a pass over 1,000 passes
   - idle: after each kind of command, the clock in which MSTATUS first
     says idle, probed at 24 delays
   - the random scripts: the clock at every wait's end, all the way
@@ -144,7 +145,7 @@ def main():
         d = os.path.join(tmp, "sim")
         os.makedirs(d, exist_ok=True)
         vhdl = os.path.join(src, "vhdl")
-        for step in (("-a", *[os.path.join(vhdl, f) for f in ("mcp_ram.vhdl", "mcp_sram.vhdl", "mcp_fpu.vhdl", "mcp.vhdl")],
+        for step in (("-a", *[os.path.join(vhdl, f) for f in ("mcp_ram.vhdl", "mcp_sram.vhdl", "mcp_cell.vhdl", "mcp_fpu.vhdl", "mcp.vhdl")],
                       os.path.join(src, "mcp", "sim", "tb_mcp.vhdl")),
                      ("-e", "tb_mcp", f"-gSCRIPT={script}", "-gFASTBUS=1")):
             sh("nvc", "--std=2008", *step, cwd=d)
@@ -256,8 +257,96 @@ def main():
             ("PJUMP always", w(0x30, 0, 0, 0, 2) + r(1, 3, 4)),
             ("FDIV, FCMP on it, PJUMP", r(5, 1, 2) + r(7, 1, 3) + w(0x30, 7, 0, 0, 4) + r(1, 3, 4)),
         )]
+        # MCP-4's cell unit (CSTEP $31, CSET $32, CIN $33, COUT $34), on a region of 3 words by 2 pairs of
+        # lines: a step is 4 x 3 x 2 + 17 clocks there, one with the other cut 4 x 3 x 1 + 17.
+        cs = lambda p=1, n=1, s=0: w(0x31, p, s, n >> 4 & 15, n & 15)
+        ci = lambda d=1, t=0, part=0, p=1: w(0x33, d, p, t, part)
+        co = lambda d=1, t=0, part=0, p=1: w(0x34, d, p, t, part)
+        progs += [(n, 0x1F, p) for n, p in (
+            ("CSTEP", cs()),
+            ("CSTEP, two steps", cs(1, 2)),
+            ("CSTEP, three steps from the other cut, through P3", cs(3, 3, 1)),
+            ("CSTEP with the flag", cs(1, 1, 2)),
+            ("CSTEP, four in a row", cs() * 4),
+            ("CSTEP, a reserved pointer", cs(0)),
+            ("CSTEP, a reserved bit", cs(1, 1, 4)),
+            ("CSET, one pair of lines, CSTEP with nothing to do, CSET back", w(0x32, 1, 0, 0, 1) + cs(1, 1, 1) + w(0x32, 1, 0, 0, 2)),
+            ("CSET", w(0x32, 3, 0, 1, 0)),
+            ("CSET, four in a row", w(0x32, 3, 0, 1, 0) * 4),
+            ("CSET, a reserved one", w(0x32, 5, 0, 0, 1)),
+            ("EOUT, CSTEP (a step after a store)", w(0x2D, 1, 0, 0, 0) + cs()),
+            ("FDIV, CSTEP (it waits for everything)", r(5, 1, 2) + cs()),
+            ("FADD, CSTEP", r(1, 1, 2) + cs()),
+            ("PSET P1 moved on, CSTEP through it", ps(1, 0x80000002) + cs()),
+            ("PIDX P2, CSTEP through it", w(0x2B, 2, 0, 3) + cs(2)),
+            ("CSTEP, EIN", cs() + w(0x29, 2, 0, 0, 0)),
+            ("CSTEP, EOUT", cs() + w(0x2D, 1, 0, 0, 0)),
+            ("CSTEP, FADD", cs() + r(1, 1, 2)),
+            ("CSTEP, PJUMP on its MCOND, taken", cs() + w(0x30, 2, 0, 0, 3) + r(1, 3, 4) + r(1, 5, 6)),
+            ("CSTEP, PJUMP on its MCOND, not taken", cs() + w(0x30, 4, 0, 0, 3) + r(1, 3, 4) + r(1, 5, 6)),
+            ("CSTEP, CIN", cs() + ci()),
+            ("CSTEP, COUT", cs() + co()),
+            ("CIN, the material", ci()),
+            ("CIN, the byte", ci(1, 0, 1)),
+            ("CIN, the five bits", ci(1, 0, 2)),
+            ("CIN, four in a row", ci() * 4),
+            ("CIN into four registers", ci(1, 0, 0) + ci(2, 0, 1) + ci(3, 0, 2, 2) + ci(4, 5, 1, 3)),
+            ("CIN, FADD on it", ci() + r(1, 2, 1)),
+            ("FADD F3, CIN of the cell there", r(1, 3, 4) + ci(1, 3)),
+            ("CIN, EIN", ci() + w(0x29, 2, 0, 0, 0)),
+            ("CIN, FMOVE, EIN", ci() + r(0, 5, 6) + w(0x29, 2, 0, 0, 0)),
+            ("CIN, 2 FMOVE, EIN", ci() + r(0, 5, 6) * 2 + w(0x29, 2, 0, 0, 0)),
+            ("CIN, 3 FMOVE, EIN", ci() + r(0, 5, 6) * 3 + w(0x29, 2, 0, 0, 0)),
+            ("CIN, VINW", ci() + w(0x2C, 2, 0, 0)),
+            ("CIN, FMOVE, VINW", ci() + r(0, 5, 6) + w(0x2C, 2, 0, 0)),
+            ("CIN, MLOAD", ci() + w(0x20, 0, 0, 0)),
+            ("CIN, MSTORE", ci() + w(0x21, 0, 0, 0)),
+            ("EIN, CIN", w(0x29, 2, 0, 0, 0) + ci()),
+            ("EOUT, CIN (a load after a store)", w(0x2D, 1, 0, 0, 0) + ci(2)),
+            ("EOUT, FMOVE, CIN", w(0x2D, 1, 0, 0, 0) + r(0, 5, 6) + ci(2)),
+            ("EOUT, 2 FMOVE, CIN", w(0x2D, 1, 0, 0, 0) + r(0, 5, 6) * 2 + ci(2)),
+            ("EOUT, 3 FMOVE, CIN", w(0x2D, 1, 0, 0, 0) + r(0, 5, 6) * 3 + ci(2)),
+            ("PSET P1 moved on, CIN through it", ps(1, 0x80000001) + ci()),
+            ("PGET P1, CIN through it", w(0x2A, 1, 0, 0) + ci(2)),
+            ("CIN of a NaN's cell", m(0, 3, 0x7FC00000) + ci(1, 3)),
+            ("CIN, a reserved pointer", ci(1, 0, 0, 0)),
+            ("CIN, a reserved part", ci(1, 0, 3)),
+            ("COUT, the material", co()),
+            ("COUT, the byte", co(1, 0, 1)),
+            ("COUT, the five bits", co(1, 0, 2)),
+            ("COUT, the material, four in a row", co() * 4),
+            ("COUT, the byte, four in a row", co(1, 0, 1) * 4),
+            ("COUT, each part", co(1, 0, 0) + co(2, 3, 1) + co(3, 5, 2, 2)),
+            ("FADD F1, COUT F1", r(1, 1, 2) + co()),
+            ("FDIV F3, COUT of the cell there", r(5, 3, 4) + co(1, 3)),
+            ("COUT, FADD", co() + r(1, 1, 2)),
+            ("COUT, CIN of it", co() + ci(2)),
+            ("COUT, the byte, CIN of it", co(1, 0, 1) + ci(2, 0, 1)),
+            ("COUT, FMOVE, CIN", co() + r(0, 5, 6) + ci(2)),
+            ("COUT, 2 FMOVE, CIN", co() + r(0, 5, 6) * 2 + ci(2)),
+            ("COUT, the byte, EIN", co(1, 0, 1) + w(0x29, 2, 0, 0, 0)),
+            ("COUT, the byte, FMOVE, EIN", co(1, 0, 1) + r(0, 5, 6) + w(0x29, 2, 0, 0, 0)),
+            ("COUT, the byte, 2 FMOVE, EIN", co(1, 0, 1) + r(0, 5, 6) * 2 + w(0x29, 2, 0, 0, 0)),
+            ("COUT, EOUT", co() + w(0x2D, 1, 0, 0, 0)),
+            ("EOUT, COUT", w(0x2D, 1, 0, 0, 0) + co()),
+            ("EOUT, COUT, the byte", w(0x2D, 1, 0, 0, 0) + co(1, 0, 1)),
+            ("COUT, CSTEP", co() + cs()),
+            ("COUT, the byte, CSTEP", co(1, 0, 1) + cs()),
+            ("COUT, VINW", co() + w(0x2C, 2, 0, 0)),
+            ("COUT, VOUT through P2", co() + w(0x26, 0, 1, 2, 2)),
+            ("VOUT through P2, COUT", w(0x26, 0, 1, 2, 2) + co()),
+            ("CIN, COUT of it elsewhere", ci(2, 0, 1) + co(2, 3, 1)),
+            ("CIN, FADD on it, COUT", ci(2) + r(1, 2, 1) + co(2)),
+            ("COUT of a NaN", m(0, 3, 0x7FC00000) + co(3)),
+            ("COUT of 1,000 (held to what fits)", m(0, 3, 1000.0) + co(3, 0, 2)),
+            ("COUT, a reserved pointer", co(1, 0, 0, 0)),
+            ("COUT, a reserved part", co(1, 0, 3)),
+        )]
+        region = bus(w(0x32, 0, 0, 0, 3) + w(0x32, 1, 0, 0, 2) + w(0x32, 2, 0, 0, 8))
         s = Script()
         s.w(0x107, 0)
+        for a, v in region:
+            s.w(a, v)
         for name, vfmt, p in progs:
             s.registers(vfmt)
             s.program(0, p + b"\x19\x00")
@@ -309,6 +398,30 @@ def main():
             ("PCNT", bus(w(0x2E, 0, 0, 0, 3))),
             ("PLOOP outside a program", bus(w(0x2F, 0, 0, 0, 0))),
             ("PRUN, PCNT 3 and a loop of FADD", bus(m(14, 0, 1 << 16 | 120))),
+            ("CSTEP", bus(cs())),
+            ("CSTEP, 256 steps", bus(cs(1, 0))),
+            ("CSTEP from the other cut, with the flag", bus(cs(2, 5, 3))),
+            ("CSTEP, a reserved one", bus(cs(0))),
+            ("CSET", bus(w(0x32, 3, 0, 1, 0))),
+            ("CSET, one pair of lines, CSTEP with nothing to do, CSET back", bus(w(0x32, 1, 0, 0, 1) + cs(1, 1, 1) + w(0x32, 1, 0, 0, 2))),
+            ("EOUT, CSTEP", bus(w(0x2D, 1, 0, 0, 0) + cs())),
+            ("FDIV, CSTEP", bus(r(5, 1, 2) + cs())),
+            ("CSTEP, EIN", bus(cs() + w(0x29, 2, 0, 0, 0))),
+            ("CSTEP, FDIV", bus(cs() + r(5, 1, 2))),
+            ("CSTEP, MPABORT with no program", bus(cs()) + [(0x12D, 0)]),
+            ("CIN, the material", bus(ci())),
+            ("CIN, the byte", bus(ci(1, 0, 1))),
+            ("CIN, the five bits", bus(ci(1, 0, 2))),
+            ("CIN, EIN", bus(ci() + w(0x29, 2, 0, 0, 0))),
+            ("CIN, a reserved part", bus(ci(1, 0, 3))),
+            ("COUT, the material", bus(co())),
+            ("COUT, the byte", bus(co(1, 0, 1))),
+            ("COUT, the five bits", bus(co(1, 0, 2))),
+            ("COUT, CIN of it", bus(co() + ci(2))),
+            ("COUT, the byte, EIN", bus(co(1, 0, 1) + w(0x29, 2, 0, 0, 0))),
+            ("COUT, CSTEP", bus(co() + cs())),
+            ("COUT, a reserved pointer", bus(co(1, 0, 0, 0))),
+            ("PRUN, CSTEP, CIN and COUT in a loop", bus(m(14, 0, 2 << 16 | 130))),
         )]
         delays = [0] + list(range(2, 16)) + [20, 24, 30, 40, 60, 66, 70, 75, 80]
         s = Script()
@@ -317,9 +430,12 @@ def main():
         s.program(110, r(1, 1, 2) + r(0x19, 0, 0))
         s.program(510, r(1, 1, 2) + r(1, 3, 4))
         s.program(120, w(0x2E, 0, 0, 0, 3) + r(1, 1, 2) + w(0x2F, 0, 0, 7, 9) + r(0x19, 0, 0))    # (PLOOP to entry 121)
+        s.program(130, w(0x2E, 0, 0, 0, 2) + cs() + ci(2) + co(2, 3, 1) + w(0x2F, 0, 0, 8, 3) + r(0x19, 0, 0))   # (to 131)
         for name, ws, vfmt in cmds:
             for dl in delays:
                 s.registers(vfmt)
+                for a, v in region:                     # (after its "I"; the tests' MRESETs put the registers back)
+                    s.w(a, v)
                 s.add("I", "T")
                 for a, v in ws:
                     s.w(a, v)
@@ -345,7 +461,7 @@ def main():
 
     # ---- random scripts: every read, and (--sim) the clock at every wait's end
     for seed in seeds:
-        body = sh(gen, seed, ncmd, "6", ok=True).splitlines()
+        body = sh(gen, seed, ncmd, "7", ok=True).splitlines()
         body = [line for line in body if line and line[0] in "WRIOA"]
         lines = ["T"]
         for line in body:

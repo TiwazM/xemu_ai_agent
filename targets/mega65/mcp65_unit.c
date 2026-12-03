@@ -48,7 +48,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA */
 #include "mcp65_unit.h"
 
 #define MID_VALUE	0x4D	// "M"
-#define MVER_VALUE	0x04	// MCP-4 (stage 1: the state memory, pointers, loops)
+#define MVER_VALUE	0x04	// MCP-4 (the state memory, pointers, loops; the cell unit)
 
 // Clocks from the clock a command is dispatched to the first clock a command that
 // needs its result can be (REFERENCE.md 11.2)
@@ -84,6 +84,16 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA */
 #define LAT_PGET	3	// a pointer out of the vertex array
 #define LAT_PIDX	3	// a pointer from a number: the stores' converter, then the add
 #define LOAD_AFTER_STORE 3	// loads share the stores' port: no load while a store is on its way (two clocks to its data)
+// MCP-4's cell unit (mcp_cell.vhdl): 4 clocks of the memory's port for a word of each of a pair's
+// two lines; 17 more for a step to start and for its pipeline to run empty (a step with no block:
+// 4 in all); 3 for a CSTEP itself. CIN: the converter makes the place, then a load. COUT holds the
+// unit: the place's and the value's conversions and the write (4 clocks), or the byte read first (6).
+#define CSTEP_CLOCKS	3
+#define CSTEP_STEP	17
+#define CSTEP_EMPTY	4
+#define LAT_CIN		6
+#define SEQ_COUT	4
+#define SEQ_COUT_PART	6
 
 #define QN		16	// the queue
 #define BIT(i)		(1U << ((i) & 15))
@@ -119,6 +129,7 @@ static uint64_t rdy_p[5];	// ... a command that needs this pointer can be (P1-P4
 static uint8_t  landed_f[16];	// this F register's last value came from a memory (EIN, VINW): it is written at a
 				// clock's end with nothing passing it on, so the register itself has it from rdy_f on
 static uint64_t st_last;	// the clock the last store was dispatched in (a sequence's: its last one's)
+static uint64_t t_cin = ~(uint64_t)0 - 8;	// the clock the last CIN was dispatched in
 // What a read gives until then: the value from before the command
 static uint32_t old_f[16], old_mint, old_p[5];
 static uint8_t  old_cond, old_flags;
@@ -154,6 +165,8 @@ struct cost_st {
 	uint8_t  lat_p;		// clocks until a pointer it writes is in
 	uint8_t  load;		// it reads the state memory: not while a store is on its way
 	uint8_t  lands;		// what it writes into F comes from a memory (see landed_f)
+	uint32_t span;		// a CSTEP: the clocks it holds the unit
+	uint8_t  cin, cout;	// a CIN (its read goes out two clocks on); a COUT (it holds the unit until its write)
 };
 
 
@@ -343,6 +356,40 @@ static void cost_of ( struct cost_st *k, const mcp_cmd *c, const int in_prog )
 					k->lands = 1;
 				}
 				break;
+			case MCPW_CSTEP:	// it waits for everything that is on its way, then holds the unit
+				if (d >= 1 && d <= 4 && !(s & 12)) {
+					const int n = (int)(c->v & 255) ? (int)(c->v & 255) : 256;
+					const uint32_t words = mcp.cset[MCPC_WORDS] ? mcp.cset[MCPC_WORDS] : 4096;
+					const uint32_t pairs = mcp.cset[MCPC_PAIRS] ? mcp.cset[MCPC_PAIRS] : 4096;
+					k->need_all = 1;
+					k->need_p = (uint8_t)(1 << d);
+					k->wr_cond = 1;
+					k->span = CSTEP_CLOCKS;
+					for (int i = 0; i < n; i++) {
+						const uint32_t cut = (uint32_t)((s ^ i) & 1);
+						k->span += pairs - cut ? 4 * words * (pairs - cut) + CSTEP_STEP : CSTEP_EMPTY;
+					}
+				}
+				break;
+			case MCPW_CIN:		// (CSET: at once)
+				if (s >= 1 && s <= 4 && u <= 2) {
+					k->need = BIT(d) | BIT(t);
+					k->wr = BIT(d);
+					k->wr_flags = 1;
+					k->need_p = (uint8_t)(1 << s);
+					k->lat = LAT_CIN;
+					k->lands = k->cin = 1;
+				}
+				break;
+			case MCPW_COUT:
+				if (s >= 1 && s <= 4 && u <= 2) {
+					k->need = BIT(d) | BIT(t);
+					k->wr_flags = 1;
+					k->store = k->cout = 1;
+					k->need_p = (uint8_t)(1 << s);
+					k->seq = u == 1 ? SEQ_COUT : SEQ_COUT_PART;
+				}
+				break;
 			case MCPW_PJUMP:	// (PCNT and PLOOP: at once)
 				k->need_cond = (uint8_t)(in_prog && d && !(s >> 1));
 				break;
@@ -425,6 +472,8 @@ static uint64_t clock_for ( const struct cost_st *k, uint64_t t )
 			t = max64(t, rdy_p[p]);
 	if (k->load)
 		t = max64(t, st_last + LOAD_AFTER_STORE);
+	if (k->load && t == t_cin + 2)		// (a CIN's read goes out in that clock)
+		t++;
 	return t;
 }
 
@@ -442,7 +491,9 @@ static int dispatch ( struct cost_st *k, const mcp_cmd *c, const int in_prog, co
 			k->seq += (uint8_t)(it_free - (t + SEQ_VNORM3_ITER_AT));
 	}
 	// (sequences put their results in place in their last clock, MSTORE in its own)
-	const uint64_t in = t + (k->seq ? k->seq - 1 : k->lat);
+	const uint64_t in = t + (k->span ? k->span - 1 : k->seq && !k->cout ? k->seq - 1 : k->lat);
+	if (k->cin)
+		t_cin = t;
 	uint16_t wr = k->wr;
 	for (int r = 0; wr; r++, wr >>= 1)
 		if (wr & 1) {
@@ -474,10 +525,10 @@ static int dispatch ( struct cost_st *k, const mcp_cmd *c, const int in_prog, co
 		}
 	if (k->iter)
 		it_free = t + k->lat;
-	t_free = t + (k->seq ? k->seq : 1);
+	t_free = t + (k->span ? k->span : k->seq ? k->seq : 1);
 	busy_end = max64(busy_end, in + !k->lands);
 	if (k->store) {		// (a sequence issues its last store two clocks before the next command can go)
-		const uint64_t last = k->seq ? t_free - 2 : t;
+		const uint64_t last = k->cout ? t_free - 3 : k->seq ? t_free - 2 : t;
 		st_free = max64(st_free, last + LAT_STORE);
 		busy_end = max64(busy_end, last + LAT_STORE + 1);
 		st_last = max64(st_last, last);
@@ -610,6 +661,7 @@ static void reset ( const uint64_t now )
 	memset(rdy_p, 0, sizeof rdy_p);
 	memset(landed_f, 0, sizeof landed_f);
 	rdy_cond = rdy_mint = rdy_flags = it_free = st_free = busy_end = st_last = 0;
+	t_cin = ~(uint64_t)0 - 8;
 	t_free = now + 1;
 }
 
@@ -800,7 +852,7 @@ unsigned int mcp65_unit_overruns ( void )
 void mcp65_unit_init ( void )
 {
 	memset(&mcp, 0, sizeof mcp);
-	mcp.stage = 6;		// the whole unit, MCP-4 stage 1
+	mcp.stage = 7;		// the whole unit, MCP-4 with its cell unit
 	mcp.sbits = 17;		// its state memory: 128 KB
 	memset(f_latch, 0, sizeof f_latch);
 	memset(mint_latch, 0, sizeof mint_latch);

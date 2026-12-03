@@ -31,7 +31,12 @@
  *        read, the pointers P1-P4, EIN, EOUT, PSET, PGET, PIDX, VINW, VOUT's
  *        and VOUTC's pointer, the window written; in programs the counters
  *        C0-C3 with PCNT and PLOOP, and PJUMP; PSET with no pointer named
- *        sets VINIDX and VFMT ("LSET") */
+ *        sets VINIDX and VFMT ("LSET")
+ *   7  + MCP-4's cell unit (MCP4.md, "Stage 3"; specified, not in the
+ *        hardware): a byte a cell in the state memory (3 bits the material,
+ *        5 the grain's own), a table of 32,768 rules on blocks of 2 x 2, a
+ *        record of each material's way with its 5 bits, CSTEP, CSET, CIN,
+ *        COUT, the cell page at $020-$05F */
 #ifndef MCP_MODEL_H
 #define MCP_MODEL_H
 
@@ -65,8 +70,23 @@ enum {
     MCPW_VIN = 0x25, MCPW_VOUT, MCPW_VOUTC,                 /* MCP-3 */
     MCPW_PSKIP = 0x28,                                      /* (stage 2) */
     MCPW_EIN = 0x29, MCPW_PGET, MCPW_PIDX, MCPW_VINW, MCPW_EOUT,  /* MCP-4 */
-    MCPW_PCNT = 0x2E, MCPW_PLOOP, MCPW_PJUMP                /* MCP-4: loops and jumps */
+    MCPW_PCNT = 0x2E, MCPW_PLOOP, MCPW_PJUMP,               /* MCP-4: loops and jumps */
+    MCPW_CSTEP = 0x31, MCPW_CSET, MCPW_CIN, MCPW_COUT       /* MCP-4: the cell unit (stage 7) */
 };
+/* the cell unit's registers that CSET writes, and what MRESET leaves in them */
+enum { MCPC_WORDS, MCPC_PAIRS, MCPC_STRIDE, MCPC_SEL, MCPC_RATE, MCPC_NSET };
+#define MCPC_SEED 0x2545F491u
+/* what one of the table's address bits 12-14 is (CSEL, two bits each) */
+enum { MCPC_COIN, MCPC_RARE, MCPC_CUT, MCPC_FLAG };
+/* a table entry: bits 0-11 the four new materials, 12-16 which old cell each
+ * new cell's five bits come from (a permutation's number, 0-23), 17 the event */
+#define MCPC_ENTRY 0x3FFFFu
+/* a material's record: bits 0-4 K; 5-6 what a cell that becomes this material
+ * gets (0 what it had, 1 K, 2 random bits and K); 8-9 and 10-11 what a step
+ * does without and with the entry's event (0 nothing, 1 one less, 2 one more);
+ * 12-14 what the material becomes when one less is asked of 0, 16-18 when one
+ * more is asked of 31 (itself: it stays) */
+#define MCPC_ATTR 0x77F7Fu
 /* memory form 15 (MCP-4): PSET */
 #define MCPM_PSET 15
 #define MCP_PSET_REL 0x80000000u                            /* each pointer named moves on by n */
@@ -151,6 +171,15 @@ typedef struct {
     uint8_t  vfmt, vposexp;         /* VFMT (5 bits), VPOSEXP (4 bits) */
     uint16_t vtxidx;                /* VTXIDX: the entry the stores go to, 10 bits */
     uint8_t  vbank;                 /* VBANK: the window's 2 KB, 4 bits */
+    /* the cell unit (stage 7) */
+    uint32_t ctab[32768];           /* the table (MRESET keeps it) */
+    uint32_t cattr[8];              /* the materials' records (kept too) */
+    uint16_t cset[MCPC_NSET];       /* CWORDS, CPAIRS, CSTRIDE (0: 4,096), CSEL, CRATE */
+    uint32_t cgen;                  /* the generator (CSEED) */
+    uint32_t cchanged;              /* the blocks the last CSTEP changed (16 bits, staying at the top) */
+    uint16_t ctptr;                 /* CTPTR */
+    uint8_t  ctbuf[4];              /* CTDATA: the entry being collected */
+    int      ctn;
 } mcp_state;
 /* everything back to its start (MRESET), but the stage and the program
  * memory's contents kept (MPPTR 0, MPLOAD restarted) */
@@ -181,6 +210,10 @@ uint8_t mcp_vreg_read(const mcp_state *s, int off);
 uint8_t mcp_window_read(const mcp_state *s, int off);
 /* stage 6: a byte written through the window */
 void mcp_window_write(mcp_state *s, int off, uint8_t v);
+/* stage 7: the clocks of the memory's port that the steps of a CSTEP with these
+ * regs take (the region's shape as it is now): 4 for a word of each of a pair's
+ * two lines, whichever the cut */
+uint32_t mcp_cstep_accesses(const mcp_state *s, int regs1, int regs2);
 /* a vertex format's size in bytes, a field's offset in it (0 position, 1
  * normal, 2 colour, 3 attributes; -1 if the format has none) */
 int mcp_vfmt_size(int fmt);
